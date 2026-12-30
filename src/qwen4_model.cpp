@@ -6359,7 +6359,8 @@ void Qwen4Engine::load_multislot_kernels() {
                                  k_ms_ple_commit_, k_ms_gdn_commit_,
                                  k_ms_attn_s1_, k_ms_attn_s1_i8_, k_ms_qkv_rope_,
                                  k_ms_qkv_rope_i8_, k_ms_idx_qk_prep_, k_ms_idx_pool_,
-                                 k_ms_idx_score_, k_ms_sparse_s1_, k_ms_sparse_s1_i8_}) {
+                                 k_ms_idx_score_, k_ms_sparse_s1_, k_ms_sparse_s1_i8_,
+                                 k_ms_qkv_rope_mf_, k_ms_attn_s1_mf_, k_ms_sparse_s1_mf_}) {
         if (k != nullptr) {
             ze_check(zeKernelSetIndirectAccess(k, ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE),
                      "zeKernelSetIndirectAccess(ms)");

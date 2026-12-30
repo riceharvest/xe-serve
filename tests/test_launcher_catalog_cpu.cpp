@@ -394,6 +394,13 @@ static void test_overrides() {
     k3.spec_k = 3;
     check(arg_of(build_serve_argv(q, k3, kModels, "", 8000), "--mtp-k") == "3", "overrides: spec_k 3");
     check(arg_of(build_serve_argv(q, {}, kModels, "", 8000), "--host") == "127.0.0.1", "overrides: default loopback");
+    check(has(q.kv_quant_options, "manifold_s4d2b"), "overrides: Qwen4 exposes manifold_s4d2b");
+    {
+        LaunchOverrides s4d;
+        s4d.kv_quant = "manifold_s4d2b";
+        check(arg_of(build_serve_argv(q, s4d, kModels, "127.0.0.1", 8000), "--kv-quant") == "manifold_s4d2b",
+              "overrides: Qwen4 accepts manifold_s4d2b");
+    }
 
     auto expect_throw = [&](const Recipe& r, const LaunchOverrides& o, int port, const std::string& what) {
         bool threw = false;
@@ -422,6 +429,7 @@ static void test_overrides() {
     expect_throw(q, with([](LaunchOverrides& o) { o.moe_host_gb = -5; }), 8000, "moe_host_gb -5");
     const Recipe& gemma = need(rs, "gemma4-12b-exl3", "overrides");
     expect_throw(gemma, with([](LaunchOverrides& o) { o.kv_quant = "int8"; }), 8000, "kv_quant on Gemma");
+    expect_throw(gemma, with([](LaunchOverrides& o) { o.kv_quant = "manifold_s4d2b"; }), 8000, "manifold_s4d2b on Gemma");
     expect_throw(gemma, with([](LaunchOverrides& o) { o.moe_host_gb = 8; }), 8000, "moe_host_gb on Gemma");
     const Recipe& ds = need(rs, "dsv41-1214-exl3-225", "overrides");
     expect_throw(ds, with([](LaunchOverrides& o) { o.spec_k = 3; }), 8000, "spec_k on DeepSeek 2.25 (no mtp.*)");

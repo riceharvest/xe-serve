@@ -1086,8 +1086,8 @@ inline uint4 q4mf_pre_v_dec_s4d2(ushort v, uint2 sh_lut) {
             const int slot = (ring_cap > 0) ? (t % ring_cap) : t; \
             float8 kf0, kf1, vf0, vf1; \
             float ks, vs; \
-            if (slot < 4) { \
-                Q4MF_LOAD_SINK_KV(k_sink, v_sink, slot) \
+            if (t < 4) { \
+                Q4MF_LOAD_SINK_KV(k_sink, v_sink, t) \
                 ks = 1.0f; vs = 1.0f; \
             } else { \
                 const long kv_row = (long)slot * Hkv + hkv; \
@@ -1208,13 +1208,15 @@ inline uint4 q4mf_pre_v_dec_s4d2(ushort v, uint2 sh_lut) {
         cur_buf = nxt_buf; \
         cur_ntok = nxt_ntok; \
     } \
-    const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256; \
-    vstore8(ov0, 0, Mid_o + mo + lane * 8); \
-    vstore8(ov1, 0, Mid_o + mo + 128 + lane * 8); \
-    if (lane == 0) { \
-        const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2; \
-        Mid_ml[ml + 0] = m_max * INV_LOG2E; \
-        Mid_ml[ml + 1] = l_sum; \
+    if (head_base + sg < gqa) { \
+        const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256; \
+        vstore8(ov0, 0, Mid_o + mo + lane * 8); \
+        vstore8(ov1, 0, Mid_o + mo + 128 + lane * 8); \
+        if (lane == 0) { \
+            const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2; \
+            Mid_ml[ml + 0] = m_max * INV_LOG2E; \
+            Mid_ml[ml + 1] = l_sum; \
+        } \
     }
 
 // =========================================================================
@@ -1906,13 +1908,13 @@ kernel void qwen4_attn_gqa_ki8_vmf4_d256(
             }
             barrier(CLK_LOCAL_MEM_FENCE);
             for (int j = 0; j < ntok; ++j) {
-                const int slot = (ring_cap > 0) ? ((tb + j) % ring_cap) : (tb + j);
+                const int t = tb + j;
                 const float8 kf0 = q4ki8_dec8(vload2(lane, dk_slm[j]));
                 const float8 kf1 = q4ki8_dec8(vload2(16 + lane, dk_slm[j]));
                 float8 vf0, vf1;
                 float vs;
-                if (slot < 4) {
-                    const long so = ((long)slot * Hkv + hkv) * 256;
+                if (t < 4) {
+                    const long so = ((long)t * Hkv + hkv) * 256;
                     vf0 = q4mf_load_bf16_8(v_sink + so + lane * 8);
                     vf1 = q4mf_load_bf16_8(v_sink + so + 128 + lane * 8);
                     vs = 1.0f;
@@ -1940,8 +1942,8 @@ kernel void qwen4_attn_gqa_ki8_vmf4_d256(
             const float8 kf1 = convert_float8(vload8(0, kp + 128 + lane * 8));
             float8 vf0, vf1;
             float vs;
-            if (slot < 4) {
-                const long so = ((long)slot * Hkv + hkv) * 256;
+            if (t < 4) {
+                const long so = ((long)t * Hkv + hkv) * 256;
                 vf0 = q4mf_load_bf16_8(v_sink + so + lane * 8);
                 vf1 = q4mf_load_bf16_8(v_sink + so + 128 + lane * 8);
                 vs = 1.0f;

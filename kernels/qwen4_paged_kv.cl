@@ -930,13 +930,15 @@ kernel void qwen4_pg_qsa_sparse_s1_i8(
     #undef PG_SP_ISSUE
     #undef PG_SP_STAGE
 
-    const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256;
-    vstore8(ov[0], 0, Mid_o + mo + lane * 8);
-    vstore8(ov[1], 0, Mid_o + mo + 128 + lane * 8);
-    if (lane == 0) {
-        const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2;
-        Mid_ml[ml + 0] = m_max;
-        Mid_ml[ml + 1] = l_sum;
+    if (head_base + sg < gqa) {
+        const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256;
+        vstore8(ov[0], 0, Mid_o + mo + lane * 8);
+        vstore8(ov[1], 0, Mid_o + mo + 128 + lane * 8);
+        if (lane == 0) {
+            const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2;
+            Mid_ml[ml + 0] = m_max;
+            Mid_ml[ml + 1] = l_sum;
+        }
     }
 }
 

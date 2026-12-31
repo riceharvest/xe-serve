@@ -11,6 +11,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace xe2 {
@@ -116,12 +117,14 @@ inline void decode_int4_uint4b8_row_to_bf16(const uint8_t* w_packed_row, const u
     const size_t bytes_per_grp = group_size >> 1;
     for (size_t g = 0; g < n_grp; ++g) {
         const float sc = fp16_to_f32(w_scales_fp16_row[g]);
+        uint16_t lut16[16];
+        for (int q = 0; q < 16; ++q) lut16[q] = f32_to_bf16_rn((float)(q - 8) * sc);
         const uint8_t* pg = w_packed_row + g * bytes_per_grp;
         uint16_t* dg = dst + g * group_size;
         for (size_t b = 0; b < bytes_per_grp; ++b) {
-            uint8_t byte = pg[b];
-            dg[b * 2]     = f32_to_bf16_rn((float)((int)(byte & 0xFu) - 8) * sc);
-            dg[b * 2 + 1] = f32_to_bf16_rn((float)((int)(byte >> 4)   - 8) * sc);
+            const uint8_t byte = pg[b];
+            dg[b * 2]     = lut16[byte & 0xFu];
+            dg[b * 2 + 1] = lut16[byte >> 4];
         }
     }
 }
@@ -135,34 +138,56 @@ inline void decode_zipf_mckp_vocab_to_bf16(
     uint16_t* dst_bf16
 ) {
     const auto& fl = fp8_e4m3fn_lut();
-    // Tier 0: rows [o0..o1) in permuted order -> scatter to perm[idx]
-    for (size_t i = o0; i < o1; ++i) {
-        const size_t local = i - o0;
-        const size_t vrow = (size_t)perm[i];
-        uint16_t* dr = dst_bf16 + vrow * hidden;
-        if (tier0_is_fp8) {
-            const float sc = tier0_sc ? tier0_sc[local] : 1.0f;
-            const uint8_t* sr = tier0_w + local * hidden;
-            for (size_t c = 0; c < hidden; ++c) dr[c] = f32_to_bf16_rn(fl[sr[c]] * sc);
-        } else {
-            std::memcpy(dr, tier0_w + local * hidden * 2, hidden * 2);
+    const size_t nthr = std::max<size_t>(1, std::min<size_t>(16, std::thread::hardware_concurrency()));
+    auto run_range = [&](size_t begin, size_t end, auto&& fn) {
+        const size_t total = (end > begin) ? (end - begin) : 0;
+        if (total == 0) return;
+        if (nthr <= 1 || total < 4096) {
+            fn(begin, end);
+            return;
         }
-    }
+        const size_t nw = std::min(nthr, (total + 1023) / 1024);
+        std::vector<std::thread> ts;
+        ts.reserve(nw);
+        for (size_t t = 0; t < nw; ++t) {
+            const size_t a = begin + (total * t) / nw;
+            const size_t b = begin + (total * (t + 1)) / nw;
+            ts.emplace_back([a, b, &fn]() { fn(a, b); });
+        }
+        for (auto& th : ts) th.join();
+    };
+    // Tier 0: rows [o0..o1) in permuted order -> scatter to perm[idx]
+    run_range(o0, o1, [&](size_t a, size_t b) {
+        for (size_t i = a; i < b; ++i) {
+            const size_t local = i - o0;
+            const size_t vrow = (size_t)perm[i];
+            uint16_t* dr = dst_bf16 + vrow * hidden;
+            if (tier0_is_fp8) {
+                const float sc = tier0_sc ? tier0_sc[local] : 1.0f;
+                const uint8_t* sr = tier0_w + local * hidden;
+                for (size_t c = 0; c < hidden; ++c) dr[c] = f32_to_bf16_rn(fl[sr[c]] * sc);
+            } else {
+                std::memcpy(dr, tier0_w + local * hidden * 2, hidden * 2);
+            }
+        }
+    });
     // Tier 1: rows [o1..o2)
     const size_t half_h = hidden >> 1;
     const size_t n_grp = hidden / (tier1_is_nvfp4 ? 16 : tier1_gs);
-    for (size_t i = o1; i < o2; ++i) {
-        const size_t local = i - o1;
-        const size_t vrow = (size_t)perm[i];
-        uint16_t* dr = dst_bf16 + vrow * hidden;
-        if (tier1_is_nvfp4) {
-            decode_nvfp4_to_bf16(tier1_packed + local * half_h, tier1_scales + local * n_grp,
-                                 s_global, 1, hidden, dr);
-        } else {
-            const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(tier1_scales) + local * n_grp;
-            decode_int4_uint4b8_row_to_bf16(tier1_packed + local * half_h, sc16, hidden, tier1_gs, dr);
+    run_range(o1, o2, [&](size_t a, size_t b) {
+        for (size_t i = a; i < b; ++i) {
+            const size_t local = i - o1;
+            const size_t vrow = (size_t)perm[i];
+            uint16_t* dr = dst_bf16 + vrow * hidden;
+            if (tier1_is_nvfp4) {
+                decode_nvfp4_to_bf16(tier1_packed + local * half_h, tier1_scales + local * n_grp,
+                                     s_global, 1, hidden, dr);
+            } else {
+                const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(tier1_scales) + local * n_grp;
+                decode_int4_uint4b8_row_to_bf16(tier1_packed + local * half_h, sc16, hidden, tier1_gs, dr);
+            }
         }
-    }
+    });
 }
 
 } // namespace frk1

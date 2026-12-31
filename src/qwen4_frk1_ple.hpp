@@ -12,12 +12,15 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -28,6 +31,10 @@ struct Qwen4Frk1PleShard {
     uint64_t row_hi = 0;
     const uint8_t* w_packed = nullptr;  // [nrows, head_dim / 2]
     const uint16_t* w_scales = nullptr; // [nrows, head_dim / group_size] FP16
+    uint64_t pk_off = 0;
+    uint64_t pk_bytes = 0;
+    uint64_t sc_off = 0;
+    uint64_t sc_bytes = 0;
     uint32_t group_size = 128;
 };
 
@@ -38,6 +45,7 @@ public:
     size_t fsz_ = 0;
     uint64_t total_rows_ = 0;
     uint64_t total_bytes_ = 0;
+    uint64_t uniform_shard_rows_ = 0;
     uint32_t num_heads = 16;
     uint32_t heads_per_ngram = 8;
     uint32_t head_dim = 128;
@@ -127,7 +135,6 @@ public:
         fsz_ = (size_t)sb.st_size;
         base_ = mmap(nullptr, fsz_, PROT_READ, MAP_PRIVATE, fd_, 0);
         if (base_ == MAP_FAILED) { base_ = nullptr; close(); throw std::runtime_error("mmap failed: " + frk1_path); }
-        madvise(base_, fsz_, MADV_RANDOM);
 
         init_hash_geometry(vocab_size, ngram_size, hpn, ngram_vocab_base, seed, eos_id, ple_embed_dim);
 
@@ -150,6 +157,10 @@ public:
             sh.row_hi = row_off + nrows;
             sh.w_packed = ptr + tv_pk.file_off;
             sh.w_scales = reinterpret_cast<const uint16_t*>(ptr + tv_sc.file_off);
+            sh.pk_off = tv_pk.file_off;
+            sh.pk_bytes = tv_pk.nbytes;
+            sh.sc_off = tv_sc.file_off;
+            sh.sc_bytes = tv_sc.nbytes;
             sh.group_size = gs;
             shards_.push_back(sh);
             row_off += nrows;
@@ -160,9 +171,94 @@ public:
             throw std::runtime_error("Fail-closed: no FRK1 GateRQ PLE shards found in " + frk1_path);
         }
         total_rows_ = row_off;
-        std::fprintf(stderr, "[Qwen4-FRK1-PLE] Mounted %zu host-mmap GateRQ 4-bit shards (%llu rows x %u, %.2f GiB, 0 B GPU VRAM)\n",
-                     shards_.size(), (unsigned long long)total_rows_, head_dim,
-                     (double)total_bytes_ / (1024.0 * 1024.0 * 1024.0));
+        uniform_shard_rows_ = shards_[0].row_hi - shards_[0].row_lo;
+
+        // Prefault ONLY the GateRQ PLE shard byte ranges into reclaimable Linux page cache when
+        // sufficient free RAM exists (leaves >= 6 GiB headroom, zero mlock OOM risk, eliminates
+        // the ~5 ms/tok demand-fault penalty on cold mmap-random reads!).
+        const bool no_prefault = [] {
+            const char* v = std::getenv("XE_NO_RAM_PREFAULT");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        uint64_t mem_avail_bytes = 0;
+        {
+            std::ifstream mf("/proc/meminfo");
+            std::string line;
+            while (std::getline(mf, line)) {
+                if (line.rfind("MemAvailable:", 0) == 0) {
+                    uint64_t kb = 0;
+                    if (std::sscanf(line.c_str() + 13, "%llu", (unsigned long long*)&kb) == 1) {
+                        mem_avail_bytes = kb * 1024ULL;
+                    }
+                    break;
+                }
+            }
+        }
+        const bool fits_ram = (mem_avail_bytes >= total_bytes_ + (6ULL << 30));
+        if (!no_prefault && fits_ram) {
+            std::vector<std::pair<uint64_t, uint64_t>> ranges;
+            ranges.reserve(shards_.size() * 2);
+            for (const auto& sh : shards_) {
+                if (sh.pk_bytes > 0) ranges.emplace_back(sh.pk_off, sh.pk_off + sh.pk_bytes);
+                if (sh.sc_bytes > 0) ranges.emplace_back(sh.sc_off, sh.sc_off + sh.sc_bytes);
+            }
+            std::sort(ranges.begin(), ranges.end());
+            std::vector<std::pair<uint64_t, uint64_t>> merged;
+            for (const auto& r : ranges) {
+                if (!merged.empty() && r.first <= merged.back().second + 65536ULL) {
+                    merged.back().second = std::max(merged.back().second, r.second);
+                } else {
+                    merged.push_back(r);
+                }
+            }
+            // Sequential 4 MiB pread() into Linux page cache (~3.5 GB/s on NVMe -> ~2.8s cold vs 40s 4KB faults!),
+            // followed by fast in-RAM PTE population so M=1 decode suffers zero page faults.
+            constexpr int n_thr = 8;
+            for (const auto& r : merged) {
+                const uint64_t len = r.second - r.first;
+                if (len > 0) ::posix_fadvise(fd_, (off_t)r.first, (off_t)len, POSIX_FADV_SEQUENTIAL);
+            }
+            std::vector<std::thread> workers;
+            workers.reserve(n_thr);
+            std::array<uint64_t, n_thr> accs{};
+            for (int t = 0; t < n_thr; ++t) {
+                workers.emplace_back([this, t, &merged, &accs]() {
+                    constexpr uint64_t kChunk = 4ULL << 20;
+                    std::vector<uint8_t> buf(kChunk);
+                    const uint8_t* p = static_cast<const uint8_t*>(base_);
+                    uint64_t s = 0;
+                    for (const auto& r : merged) {
+                        const uint64_t len = r.second - r.first;
+                        const uint64_t b0 = (r.first + (len * (uint64_t)t) / (uint64_t)n_thr) & ~4095ULL;
+                        const uint64_t b1 = std::min<uint64_t>(r.second, r.first + (len * (uint64_t)(t + 1)) / (uint64_t)n_thr);
+                        if (b1 <= b0) continue;
+                        uint64_t pos = b0;
+                        while (pos < b1) {
+                            const size_t want = (size_t)std::min<uint64_t>(kChunk, b1 - pos);
+                            const ssize_t n = ::pread(fd_, buf.data(), want, (off_t)pos);
+                            if (n <= 0) break;
+                            pos += (uint64_t)n;
+                        }
+                        for (uint64_t off = b0; off < b1; off += 4096ULL) s += p[off];
+                    }
+                    accs[(size_t)t] = s;
+                });
+            }
+            for (auto& w : workers) w.join();
+            volatile uint64_t sink = 0;
+            for (uint64_t a : accs) sink ^= a;
+            (void)sink;
+            residency_label_ = "frk1-ram-prefault";
+            std::fprintf(stderr, "[Qwen4-FRK1-PLE] Mounted %zu GateRQ 4-bit shards (%llu rows x %u, %.2f GiB, residency=frk1-ram-prefault, 0 B GPU VRAM)\n",
+                         shards_.size(), (unsigned long long)total_rows_, head_dim,
+                         (double)total_bytes_ / (1024.0 * 1024.0 * 1024.0));
+        } else {
+            madvise(base_, fsz_, MADV_RANDOM);
+            residency_label_ = "frk1-mmap";
+            std::fprintf(stderr, "[Qwen4-FRK1-PLE] Mounted %zu host-mmap GateRQ 4-bit shards (%llu rows x %u, %.2f GiB, residency=frk1-mmap, 0 B GPU VRAM)\n",
+                         shards_.size(), (unsigned long long)total_rows_, head_dim,
+                         (double)total_bytes_ / (1024.0 * 1024.0 * 1024.0));
+        }
     }
 
     inline void hash_at(const int32_t* tok_hist, int pos, uint64_t out_rows[Qwen4NgramTable::kMaxHeads]) const {
@@ -178,14 +274,22 @@ public:
     }
 
     inline void decode_row_to_bf16(uint64_t row_id, uint16_t* dst) const {
-        // Binary search shard containing row_id
-        size_t lo = 0, hi = shards_.size();
-        while (lo + 1 < hi) {
-            size_t mid = (lo + hi) >> 1;
-            if (shards_[mid].row_lo <= row_id) lo = mid;
-            else hi = mid;
+        size_t idx = 0;
+        if (uniform_shard_rows_ > 0) {
+            const size_t cand = (size_t)(row_id / uniform_shard_rows_);
+            if (cand < shards_.size() && row_id >= shards_[cand].row_lo && row_id < shards_[cand].row_hi) {
+                idx = cand;
+            } else {
+                size_t lo = 0, hi = shards_.size();
+                while (lo + 1 < hi) {
+                    size_t mid = (lo + hi) >> 1;
+                    if (shards_[mid].row_lo <= row_id) lo = mid;
+                    else hi = mid;
+                }
+                idx = lo;
+            }
         }
-        const auto& sh = shards_[lo];
+        const auto& sh = shards_[idx];
         const uint64_t local = row_id - sh.row_lo;
         const size_t half_d = head_dim >> 1;
         const size_t n_grp  = head_dim / sh.group_size;

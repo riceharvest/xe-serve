@@ -294,6 +294,10 @@ void SafetensorsStore::read_tensor(const TensorView& tv, void* dst_host) const {
         virtual_fill(tv)(dst_host);
         return;
     }
+    if (is_owned_host(tv)) {
+        std::memcpy(dst_host, tv.data, tv.nbytes);
+        return;
+    }
     if (tv.file_idx >= files_.size()) throw std::runtime_error("read_tensor: tensor file index out of range");
     const auto& mf = files_.at(tv.file_idx);
     if (tv.file_off > mf.size || tv.nbytes > mf.size - tv.file_off) {
@@ -910,23 +914,22 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
             }
         }
 
-        // 3. Non-expert tensors -> direct mmap view for raw, or decoded BF16 buffer
+        // 3. Non-expert tensors -> direct mmap view for raw, or zero-copy lazy virtuals
+        //    (avoids eager multi-GB CPU decode when open_dir is called for census/inspection!)
         if (storage == "raw" && !tm.at("blobs").arr.empty()) {
             const JsonVal* b0 = &tm.at("blobs").arr[0];
             TensorView tv = mk_blob_view(b0);
             tv.shape = lshape;
-            // Convert FP32 routers/weights to BF16 (keep A_log & dt_bias in FP32) for Qwen4Engine fused BF16 loaders
+            // Lazily convert FP32 routers/weights to BF16 (keep A_log & dt_bias in FP32)
             if (tv.dtype == "F32" && name.find("A_log") == std::string::npos && name.find("dt_bias") == std::string::npos) {
+                const uint8_t* src_raw = tv.data;
                 const size_t n = tv.nbytes / 4;
-                owned_bufs_.emplace_back(n * 2);
-                const float* src_f = reinterpret_cast<const float*>(tv.data);
-                uint16_t* dst_b = reinterpret_cast<uint16_t*>(owned_bufs_.back().data());
-                for (size_t i = 0; i < n; ++i) dst_b[i] = frk1::f32_to_bf16_rn(src_f[i]);
-                tv.data = owned_bufs_.back().data();
-                tv.nbytes = n * 2;
-                tv.dtype = "BF16";
-                tv.file_idx = kOwnedHostFile;
-                tv.file_off = 0;
+                add_virtual(name, "BF16", lshape, n * 2, [src_raw, n](void* dst_v) {
+                    const float* src_f = reinterpret_cast<const float*>(src_raw);
+                    uint16_t* dst_b = reinterpret_cast<uint16_t*>(dst_v);
+                    for (size_t i = 0; i < n; ++i) dst_b[i] = frk1::f32_to_bf16_rn(src_f[i]);
+                });
+                continue;
             }
             tensors_[name] = std::move(tv);
             continue;
@@ -934,21 +937,34 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
 
         size_t nelems = 1;
         for (int64_t d : lshape) nelems *= (size_t)d;
-        owned_bufs_.emplace_back(nelems * 2);
-        uint16_t* dst = reinterpret_cast<uint16_t*>(owned_bufs_.back().data());
 
         if (storage == "fp8_row" && bmap.count("w_fp8") && bmap.count("w_scales")) {
             const TensorView v_w = mk_blob_view(bmap["w_fp8"]);
             const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            // Expose zero-copy raw FP8 + FP32 row scales so Qwen4Engine can load dense=8b W8A16 INT8
+            // and HC INT8-g32 directly from mmap with zero BF16 intermediate!
+            tensors_[name + ".frk1_w_fp8"]    = v_w;
+            tensors_[name + ".frk1_w_scales"] = v_s;
+            const uint8_t* w_ptr = v_w.data;
+            const float*   s_ptr = reinterpret_cast<const float*>(v_s.data);
             const size_t rows = (size_t)lshape[0];
             const size_t cols = nelems / std::max<size_t>(1, rows);
-            frk1::decode_fp8_row_to_bf16(v_w.data, reinterpret_cast<const float*>(v_s.data), rows, cols, dst);
+            add_virtual(name, "BF16", lshape, nelems * 2, [w_ptr, s_ptr, rows, cols](void* dst_v) {
+                frk1::decode_fp8_row_to_bf16(w_ptr, s_ptr, rows, cols, reinterpret_cast<uint16_t*>(dst_v));
+            });
+            ++decoded_non_exp;
         } else if (mode_name == "MODE_N_NVFP4" && bmap.count("w_packed") && bmap.count("w_scales")) {
             const TensorView v_p = mk_blob_view(bmap["w_packed"]);
             const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            const uint8_t* p_ptr = v_p.data;
+            const uint8_t* s_ptr = v_s.data;
+            const float sg_f = (float)s_global;
             const size_t rows = (size_t)lshape[0];
             const size_t cols = nelems / std::max<size_t>(1, rows);
-            frk1::decode_nvfp4_to_bf16(v_p.data, v_s.data, (float)s_global, rows, cols, dst);
+            add_virtual(name, "BF16", lshape, nelems * 2, [p_ptr, s_ptr, sg_f, rows, cols](void* dst_v) {
+                frk1::decode_nvfp4_to_bf16(p_ptr, s_ptr, sg_f, rows, cols, reinterpret_cast<uint16_t*>(dst_v));
+            });
+            ++decoded_non_exp;
         } else if (mode_name == "ZIPF_MCKP_VOCAB") {
             const auto& em = tm.at("extra_meta");
             const auto& offs = em.at("tier_offsets").arr;
@@ -958,46 +974,40 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
             const bool t0_fp8 = em.has("tier0_dtype") && em.at("tier0_dtype").as_str() == "fp8";
             const bool t1_nv  = !em.has("tier1_mode") || em.at("tier1_mode").as_str() == "nvfp4";
             const size_t t1_gs = em.has("tier1_group_size") ? (size_t)em.at("tier1_group_size").as_int() : 16;
-            const TensorView v_perm = mk_blob_view(bmap["perm"]);
-            const TensorView v_t0w  = mk_blob_view(bmap["tier0_weight"]);
-            const float* t0_sc = bmap.count("tier0_scales") ? reinterpret_cast<const float*>(mk_blob_view(bmap["tier0_scales"]).data) : nullptr;
-            const uint8_t* t1_p = bmap.count("tier1_packed") ? mk_blob_view(bmap["tier1_packed"]).data : nullptr;
-            const uint8_t* t1_s = bmap.count("tier1_scales") ? mk_blob_view(bmap["tier1_scales"]).data : nullptr;
-            frk1::decode_zipf_mckp_vocab_to_bf16(
-                (size_t)lshape[0], (size_t)lshape[1],
-                reinterpret_cast<const int32_t*>(v_perm.data),
-                o0, o1, o2, v_t0w.data, t0_sc, t0_fp8,
-                t1_p, t1_s, (float)s_global, t1_nv, t1_gs, dst
-            );
+            const int32_t* perm_p = reinterpret_cast<const int32_t*>(mk_blob_view(bmap["perm"]).data);
+            const uint8_t* t0w_p  = mk_blob_view(bmap["tier0_weight"]).data;
+            const float*   t0s_p  = bmap.count("tier0_scales") ? reinterpret_cast<const float*>(mk_blob_view(bmap["tier0_scales"]).data) : nullptr;
+            const uint8_t* t1p_p  = bmap.count("tier1_packed") ? mk_blob_view(bmap["tier1_packed"]).data : nullptr;
+            const uint8_t* t1s_p  = bmap.count("tier1_scales") ? mk_blob_view(bmap["tier1_scales"]).data : nullptr;
+            const size_t v_rows = (size_t)lshape[0];
+            const size_t v_hid  = (size_t)lshape[1];
+            const float  sg_f   = (float)s_global;
+            add_virtual(name, "BF16", lshape, nelems * 2,
+                        [v_rows, v_hid, perm_p, o0, o1, o2, t0w_p, t0s_p, t0_fp8, t1p_p, t1s_p, sg_f, t1_nv, t1_gs](void* dst_v) {
+                frk1::decode_zipf_mckp_vocab_to_bf16(
+                    v_rows, v_hid, perm_p, o0, o1, o2, t0w_p, t0s_p, t0_fp8,
+                    t1p_p, t1s_p, sg_f, t1_nv, t1_gs, reinterpret_cast<uint16_t*>(dst_v));
+            });
+            ++decoded_non_exp;
         } else if (mode_name == "MODE_N_INT4_G128" && bmap.count("w_packed") && bmap.count("w_scales")) {
             const TensorView v_p = mk_blob_view(bmap["w_packed"]);
             const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            const uint8_t*  p_ptr = v_p.data;
+            const uint16_t* s_ptr = reinterpret_cast<const uint16_t*>(v_s.data);
             const size_t rows = (size_t)lshape[0];
             const size_t cols = nelems / std::max<size_t>(1, rows);
             const size_t gs = tm.has("group_size") ? (size_t)tm.at("group_size").as_int() : 128;
-            for (size_t r = 0; r < rows; ++r) {
-                frk1::decode_int4_uint4b8_row_to_bf16(
-                    v_p.data + r * (cols >> 1),
-                    reinterpret_cast<const uint16_t*>(v_s.data) + r * (cols / gs),
-                    cols, gs, dst + r * cols
-                );
-            }
-        } else {
-            owned_bufs_.pop_back();
-            continue;
+            add_virtual(name, "BF16", lshape, nelems * 2, [p_ptr, s_ptr, rows, cols, gs](void* dst_v) {
+                uint16_t* dst = reinterpret_cast<uint16_t*>(dst_v);
+                for (size_t r = 0; r < rows; ++r) {
+                    frk1::decode_int4_uint4b8_row_to_bf16(
+                        p_ptr + r * (cols >> 1), s_ptr + r * (cols / gs), cols, gs, dst + r * cols);
+                }
+            });
+            ++decoded_non_exp;
         }
-
-        TensorView tv;
-        tv.data = owned_bufs_.back().data();
-        tv.nbytes = nelems * 2;
-        tv.dtype = "BF16";
-        tv.shape = lshape;
-        tv.file_idx = kOwnedHostFile;
-        tv.file_off = 0;
-        tensors_[name] = std::move(tv);
-        ++decoded_non_exp;
     }
-    std::fprintf(stderr, "[FRK1] Opened %s (%.2f GiB): %zu spine decoded, %zu expert slabs zero-copy, %zu PLE shards\n",
+    std::fprintf(stderr, "[FRK1] Opened %s (%.2f GiB): %zu spine lazy/zero-copy, %zu expert slabs zero-copy, %zu PLE shards\n",
                  path.c_str(), (double)fsz / (1024.0 * 1024.0 * 1024.0),
                  decoded_non_exp, registered_exp, registered_ple);
 }

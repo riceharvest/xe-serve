@@ -402,6 +402,15 @@ TARGETS = [
     ("xe_p2p_mailbox", "xe_p2p_mailbox.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      5, True, None),
+    # Native Frank (FRK1) Qwen4 NVFP4 & FP8-row MoE kernels:
+    #   - qwen4_frk1_nvfp4: 256-GRF XMX DPAS bucketed prefill + all 11 kernels, 0-spill gated on bmg_g21 & bmg_g31.
+    #   - qwen4_frk1_nvfp4_decode128: 128-GRF high-occupancy decode + fused W2-reduce-shared + gather, 0-spill gated.
+    ("qwen4_frk1_nvfp4", "qwen4_frk1_nvfp4.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     11, True, None),
+    ("qwen4_frk1_nvfp4_decode128", "qwen4_frk1_nvfp4.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_FRK1_DECODE128_ONLY",
+     7, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

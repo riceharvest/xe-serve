@@ -912,6 +912,16 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
                 ++registered_exp;
                 continue;
             }
+            if (storage == "linear_compensator" && bmap.count("a_weight") && bmap.count("b_weight")) {
+                tensors_[name + ".frk1_comp_a"] = mk_blob_view(bmap["a_weight"]);
+                tensors_[name + ".frk1_comp_b"] = mk_blob_view(bmap["b_weight"]);
+                const double sc = (has_em && tm.at("extra_meta").has("scale"))
+                                      ? tm.at("extra_meta").at("scale").as_double(s_global)
+                                      : s_global;
+                metadata_[name + ".frk1_comp_scale"] = std::to_string(sc);
+                ++decoded_non_exp;
+                continue;
+            }
             if (storage == "fp8_row" && bmap.count("w_fp8") && bmap.count("w_scales")) {
                 tensors_[name + ".frk1_w_fp8"] = mk_blob_view(bmap["w_fp8"]);
                 tensors_[name + ".frk1_w_scales"] = mk_blob_view(bmap["w_scales"]);
@@ -945,6 +955,17 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
         size_t nelems = 1;
         for (int64_t d : lshape) nelems *= (size_t)d;
 
+        if (storage == "linear_compensator" && bmap.count("a_weight") && bmap.count("b_weight")) {
+            tensors_[name + ".frk1_comp_a"] = mk_blob_view(bmap["a_weight"]);
+            tensors_[name + ".frk1_comp_b"] = mk_blob_view(bmap["b_weight"]);
+            const double sc = (has_em && tm.at("extra_meta").has("scale"))
+                                  ? tm.at("extra_meta").at("scale").as_double(s_global)
+                                  : s_global;
+            metadata_[name + ".frk1_comp_scale"] = std::to_string(sc);
+            ++decoded_non_exp;
+            continue;
+        }
+
         if (storage == "fp8_row" && bmap.count("w_fp8") && bmap.count("w_scales")) {
             const TensorView v_w = mk_blob_view(bmap["w_fp8"]);
             const TensorView v_s = mk_blob_view(bmap["w_scales"]);
@@ -963,6 +984,9 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
         } else if (mode_name == "MODE_N_NVFP4" && bmap.count("w_packed") && bmap.count("w_scales")) {
             const TensorView v_p = mk_blob_view(bmap["w_packed"]);
             const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            tensors_[name + ".frk1_w_packed"] = v_p;
+            tensors_[name + ".frk1_w_scales"] = v_s;
+            metadata_[name + ".frk1_s_global"] = std::to_string(s_global);
             const uint8_t* p_ptr = v_p.data;
             const uint8_t* s_ptr = v_s.data;
             const float sg_f = (float)s_global;
@@ -981,11 +1005,31 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
             const bool t0_fp8 = em.has("tier0_dtype") && em.at("tier0_dtype").as_str() == "fp8";
             const bool t1_nv  = !em.has("tier1_mode") || em.at("tier1_mode").as_str() == "nvfp4";
             const size_t t1_gs = em.has("tier1_group_size") ? (size_t)em.at("tier1_group_size").as_int() : 16;
-            const int32_t* perm_p = reinterpret_cast<const int32_t*>(mk_blob_view(bmap["perm"]).data);
-            const uint8_t* t0w_p  = mk_blob_view(bmap["tier0_weight"]).data;
-            const float*   t0s_p  = bmap.count("tier0_scales") ? reinterpret_cast<const float*>(mk_blob_view(bmap["tier0_scales"]).data) : nullptr;
-            const uint8_t* t1p_p  = bmap.count("tier1_packed") ? mk_blob_view(bmap["tier1_packed"]).data : nullptr;
-            const uint8_t* t1s_p  = bmap.count("tier1_scales") ? mk_blob_view(bmap["tier1_scales"]).data : nullptr;
+            const TensorView v_perm = mk_blob_view(bmap["perm"]);
+            const TensorView v_t0w  = mk_blob_view(bmap["tier0_weight"]);
+            const bool has_t0s = bmap.count("tier0_scales") > 0;
+            const bool has_t1p = bmap.count("tier1_packed") > 0;
+            const bool has_t1s = bmap.count("tier1_scales") > 0;
+            const TensorView v_t0s = has_t0s ? mk_blob_view(bmap["tier0_scales"]) : TensorView{};
+            const TensorView v_t1p = has_t1p ? mk_blob_view(bmap["tier1_packed"]) : TensorView{};
+            const TensorView v_t1s = has_t1s ? mk_blob_view(bmap["tier1_scales"]) : TensorView{};
+            if (has_t0s && has_t1p && has_t1s && o0 == 0 && o1 > 0 && o2 > o1) {
+                tensors_[name + ".frk1_zipf_perm"] = v_perm;
+                tensors_[name + ".frk1_zipf_t0_w"] = v_t0w;
+                tensors_[name + ".frk1_zipf_t0_s"] = v_t0s;
+                tensors_[name + ".frk1_zipf_t1_p"] = v_t1p;
+                tensors_[name + ".frk1_zipf_t1_s"] = v_t1s;
+                metadata_[name + ".frk1_zipf_n0"] = std::to_string(o1 - o0);
+                metadata_[name + ".frk1_zipf_n1"] = std::to_string(o2 - o1);
+                metadata_[name + ".frk1_zipf_t0_fp8"] = t0_fp8 ? "1" : "0";
+                metadata_[name + ".frk1_zipf_t1_nvfp4"] = t1_nv ? "1" : "0";
+                metadata_[name + ".frk1_s_global"] = std::to_string(s_global);
+            }
+            const int32_t* perm_p = reinterpret_cast<const int32_t*>(v_perm.data);
+            const uint8_t* t0w_p  = v_t0w.data;
+            const float*   t0s_p  = has_t0s ? reinterpret_cast<const float*>(v_t0s.data) : nullptr;
+            const uint8_t* t1p_p  = has_t1p ? v_t1p.data : nullptr;
+            const uint8_t* t1s_p  = has_t1s ? v_t1s.data : nullptr;
             const size_t v_rows = (size_t)lshape[0];
             const size_t v_hid  = (size_t)lshape[1];
             const float  sg_f   = (float)s_global;

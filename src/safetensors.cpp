@@ -857,11 +857,6 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
     for (const auto& tm : arr) {
         const std::string name = tm.at("name").as_str();
         if (name.rfind("model.visual.", 0) == 0 || name.rfind("mtp.", 0) == 0) continue;
-        if (name.size() > 18 &&
-            (name.ends_with(".layer_multipliers") || name.ends_with(".ngram_heads_offsets") ||
-             name.ends_with(".ngram_heads_vocab_sizes"))) {
-            continue;
-        }
         const std::string mode_name = tm.at("mode_name").as_str();
         const double s_global = tm.has("s_global") ? tm.at("s_global").as_double(1.0) : 1.0;
         std::vector<int64_t> lshape;
@@ -884,6 +879,18 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
             tv.file_off = off;
             return tv;
         };
+
+        if (name.size() > 18 &&
+            (name.ends_with(".layer_multipliers") || name.ends_with(".ngram_heads_offsets") ||
+             name.ends_with(".ngram_heads_vocab_sizes"))) {
+            // Preserve exact int64 PLE hash metadata if present; skip lossy BF16-cast copies.
+            if (!tm.at("blobs").arr.empty() && tm.at("blobs").arr[0].at("dtype").as_str() == "int64") {
+                TensorView tv = mk_blob_view(&tm.at("blobs").arr[0]);
+                tv.shape = lshape;
+                tensors_[name] = std::move(tv);
+            }
+            continue;
+        }
 
         // 1. PLE GateRQ 4-bit shards -> zero-copy mmap views
         if (name.find("ngram_embedding.shard_") != std::string::npos) {

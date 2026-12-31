@@ -7728,14 +7728,17 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             k_frk1_fp8_w13_xmx_     = l0_.try_get_kernel(mod_frk1_, "q4_frk1_fp8_w13_xmx");
             k_frk1_fp8_w2_xmx_      = l0_.try_get_kernel(mod_frk1_, "q4_frk1_fp8_w2_xmx");
         }
-        const uint64_t ng_base = tc.has("ngram_vocab_size_base")
-            ? (uint64_t)tc.at("ngram_vocab_size_base").as_int() : 10000000ULL;
-        const int ng_seed = tc.has("seed") ? (int)tc.at("seed").as_int() : 10007;
-        ngram_table_.load_frk1(st.metadata().at("frk1_path"), st, cfg_.ple_layer_idx,
-                               cfg_.vocab_size, cfg_.ngram_size, cfg_.heads_per_ngram,
-                               ng_base, ng_seed, cfg_.eos_token_id, cfg_.ple_embed_dim);
-        ngram_table_.check_geometry(cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
-    } else {
+        if (ngram_path.empty()) {
+            const uint64_t ng_base = tc.has("ngram_vocab_size_base")
+                ? (uint64_t)tc.at("ngram_vocab_size_base").as_int() : 10000000ULL;
+            const int ng_seed = tc.has("seed") ? (int)tc.at("seed").as_int() : 10007;
+            ngram_table_.load_frk1(st.metadata().at("frk1_path"), st, cfg_.ple_layer_idx,
+                                   cfg_.vocab_size, cfg_.ngram_size, cfg_.heads_per_ngram,
+                                   ng_base, ng_seed, cfg_.eos_token_id, cfg_.ple_embed_dim);
+            ngram_table_.check_geometry(cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
+        }
+    }
+    if (!is_frk1_model || !ngram_path.empty()) {
     std::string ng_p = ngram_path;
     if (ng_p.empty()) {
         for (const char* cand : {"ngram_lm4_row160.bin", "ngram_int8_row160.bin", "ngram_lm4.bin",

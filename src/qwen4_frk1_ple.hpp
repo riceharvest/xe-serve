@@ -113,7 +113,8 @@ public:
             off += sz;
         }
         // Exact Qwen4-35B-A3B ple_layer_index=0 multipliers from Qwen4ExpTextNGramEmbedding
-        multipliers = {15593480157191LL, 19539663919993LL, 27499410287271LL};
+        // (verified bit-exact against ngram_int8_row128.bin header).
+        multipliers = {23703573157769LL, 20109073645365LL, 8052911324071LL};
         (void)vocab_size;
         (void)seed;
     }
@@ -137,6 +138,29 @@ public:
         if (base_ == MAP_FAILED) { base_ = nullptr; close(); throw std::runtime_error("mmap failed: " + frk1_path); }
 
         init_hash_geometry(vocab_size, ngram_size, hpn, ngram_vocab_base, seed, eos_id, ple_embed_dim);
+        // If the FRK1 container stores exact int64 PLE hash metadata, prefer it over defaults.
+        const std::string ple_meta_pfx = "model.language_model.layers." + std::to_string(ple_layer_idx) +
+                                         ".ple.ple_embedding.";
+        if (st.has(ple_meta_pfx + "layer_multipliers")) {
+            const auto& tv = st.get(ple_meta_pfx + "layer_multipliers");
+            if (tv.dtype == "I64" && tv.nbytes >= 3 * sizeof(int64_t) && !SafetensorsStore::is_virtual(tv)) {
+                std::memcpy(multipliers.data(), tv.data, 3 * sizeof(int64_t));
+            }
+        }
+        if (st.has(ple_meta_pfx + "ngram_heads_vocab_sizes")) {
+            const auto& tv = st.get(ple_meta_pfx + "ngram_heads_vocab_sizes");
+            if (tv.dtype == "I64" && tv.nbytes >= (size_t)num_heads * sizeof(int64_t) && !SafetensorsStore::is_virtual(tv)) {
+                const int64_t* src = reinterpret_cast<const int64_t*>(tv.data);
+                for (uint32_t h = 0; h < num_heads; ++h) vocab_sizes[h] = (uint64_t)src[h];
+            }
+        }
+        if (st.has(ple_meta_pfx + "ngram_heads_offsets")) {
+            const auto& tv = st.get(ple_meta_pfx + "ngram_heads_offsets");
+            if (tv.dtype == "I64" && tv.nbytes >= (size_t)num_heads * sizeof(int64_t) && !SafetensorsStore::is_virtual(tv)) {
+                const int64_t* src = reinterpret_cast<const int64_t*>(tv.data);
+                for (uint32_t h = 0; h < num_heads; ++h) offsets[h] = (uint64_t)src[h];
+            }
+        }
 
         const std::string pfx = "model.language_model.layers." + std::to_string(ple_layer_idx) +
                                 ".ple.ple_embedding.ngram_embedding.shard_";

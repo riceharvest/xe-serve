@@ -227,7 +227,9 @@ __kernel void q4_frk1_nvfp4_w2_reduce_sh(
             d1 += frk_e2m1_dot8(pw1.y, frk_unpack_bf16_8(a_ptr[(16 + lane) * 2 + 1]));
             acc_e = fma(d1, frk_e4m3_scale(sc1), acc_e);
 
-            total = fma(wk, acc_e, total);
+            // Bit-exact match with standalone q4_frk1_nvfp4_w2 -> BF16 -> qwen4_moe_reduce_add_shared_bf16
+            const float ek = frk_bf16_to_f32(frk_f32_to_bf16(sub_group_reduce_add(acc_e) * s_global_scaled));
+            if (lane == 0) total = fma(wk, ek, total);
         }
     } else {
         for (int k = 0; k < top_k; ++k) {
@@ -250,16 +252,16 @@ __kernel void q4_frk1_nvfp4_w2_reduce_sh(
                     acc_e = fma(d, frk_e4m3_scale(sc), acc_e);
                 }
             }
-            total = fma(wk, acc_e, total);
+            const float ek = frk_bf16_to_f32(frk_f32_to_bf16(sub_group_reduce_add(acc_e) * s_global_scaled));
+            if (lane == 0) total = fma(wk, ek, total);
         }
     }
 
-    const float val = sub_group_reduce_add(total) * s_global_scaled;
     if (lane == 0) {
         const long out_idx = (long)m * (long)H + (long)j;
         const float sh = frk_bf16_to_f32(ShOut[out_idx]);
         const float sg_w = ShGate[m];
-        Out[out_idx] = frk_f32_to_bf16(fma(sg_w, sh, val));
+        Out[out_idx] = frk_f32_to_bf16(fma(sg_w, sh, total));
     }
 }
 
@@ -424,15 +426,15 @@ __kernel void q4_frk1_fp8_w2_reduce_sh(
                 acc_e += frk_dot8(wv, av);
             }
         }
-        total = fma(wk * (S2[row] * 256.0f), acc_e, total);
+        const float ek = frk_bf16_to_f32(frk_f32_to_bf16(sub_group_reduce_add(acc_e) * (S2[row] * 256.0f)));
+        if (lane == 0) total = fma(wk, ek, total);
     }
 
-    const float val = sub_group_reduce_add(total);
     if (lane == 0) {
         const long out_idx = (long)m * (long)H + (long)j;
         const float sh = frk_bf16_to_f32(ShOut[out_idx]);
         const float sg_w = ShGate[m];
-        Out[out_idx] = frk_f32_to_bf16(fma(sg_w, sh, val));
+        Out[out_idx] = frk_f32_to_bf16(fma(sg_w, sh, total));
     }
 }
 

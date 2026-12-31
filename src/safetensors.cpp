@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "safetensors.hpp"
+#include "frk1_codec.hpp"
 #include "json_mini.hpp"
 #include "xefitq_v4_format.hpp"
 #ifndef XE_SAFETENSORS_CPU_ONLY
@@ -209,6 +210,11 @@ void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const Tenso
         l0_.sync();
         return;
     }
+    if (is_owned_host(tv)) {
+        l0_.h2d(dst_dev, tv.data, tv.nbytes);
+        l0_.sync();
+        return;
+    }
     if (tv.file_idx >= st.num_files()) {
         throw std::runtime_error("H2DStream::upload: tensor file index out of range");
     }
@@ -244,6 +250,10 @@ void SafetensorsStore::H2DStream::read_host(const SafetensorsStore& st, const Te
     if (dst_host == nullptr) throw std::invalid_argument("H2DStream::read_host: null destination");
     if (is_virtual(tv)) {
         st.virtual_fill(tv)(dst_host);
+        return;
+    }
+    if (is_owned_host(tv)) {
+        std::memcpy(dst_host, tv.data, tv.nbytes);
         return;
     }
     if (tv.file_idx >= st.num_files()) throw std::runtime_error("H2DStream::read_host: tensor file index out of range");
@@ -440,6 +450,7 @@ void SafetensorsStore::close_all() {
     tensors_.clear();
     metadata_.clear();
     virtuals_.clear();
+    owned_bufs_.clear();
 }
 
 const std::function<void(void*)>& SafetensorsStore::virtual_fill(const TensorView& tv) const {
@@ -569,6 +580,9 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
         shards.push_back(model_dir + "/model.safetensors");
     } else if (::access((model_dir + "/consolidated.safetensors").c_str(), R_OK) == 0) {
         shards.push_back(model_dir + "/consolidated.safetensors");
+    } else if (::access((model_dir + "/model.frk1").c_str(), R_OK) == 0) {
+        open_frk1_file(model_dir + "/model.frk1");
+        return;
     } else {
         shards.push_back(model_dir + "/model.safetensors");
     }
@@ -791,6 +805,201 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
                      std::chrono::duration<double, std::milli>(t2 - t1).count(),
                      tensors_.size());
     }
+}
+
+void SafetensorsStore::open_frk1_file(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("Cannot open FRK1 container: " + path);
+    struct stat st{};
+    if (fstat(fd, &st) != 0) { close(fd); throw std::runtime_error("fstat failed: " + path); }
+    const size_t fsz = (size_t)st.st_size;
+    if (fsz < 88) { close(fd); throw std::runtime_error("Truncated FRK1 (<88 B): " + path); }
+    void* base = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (base == MAP_FAILED) { close(fd); throw std::runtime_error("mmap failed: " + path); }
+    madvise(base, fsz, MADV_RANDOM);
+    const uint32_t file_idx = (uint32_t)files_.size();
+    files_.push_back({path, fd, base, fsz});
+
+    const uint8_t* ptr = static_cast<const uint8_t*>(base);
+    static constexpr uint8_t kMagic[8] = {'F','R','K','1',0,1,0,0};
+    if (std::memcmp(ptr, kMagic, 8) != 0) {
+        throw std::runtime_error("Invalid FRK1 magic in " + path);
+    }
+    uint64_t hlen = 0;
+    std::memcpy(&hlen, ptr + 8, 8);
+    if (hlen == 0 || 88 + hlen > fsz) {
+        throw std::runtime_error("Corrupt FRK1 header length in " + path);
+    }
+    JsonVal hdr = JsonParser::parse(reinterpret_cast<const char*>(ptr + 88), (size_t)hlen);
+    uint64_t align = hdr.has("payload_alignment") ? (uint64_t)hdr.at("payload_alignment").as_int() : 4096ULL;
+    if (align == 0) align = 128ULL;
+    const uint64_t payload_base = ((88ULL + hlen + align - 1ULL) / align) * align;
+
+    metadata_["frk1_format"] = "1";
+    metadata_["frk1_path"] = path;
+
+    auto map_dtype = [](const std::string& dt) -> std::string {
+        if (dt == "bfloat16") return "BF16";
+        if (dt == "float32") return "F32";
+        if (dt == "float16") return "F16";
+        if (dt == "uint8") return "U8";
+        if (dt == "int32") return "I32";
+        if (dt == "int64") return "I64";
+        return "U8";
+    };
+
+    const auto& arr = hdr.at("tensors").arr;
+    size_t decoded_non_exp = 0, registered_exp = 0, registered_ple = 0;
+    for (const auto& tm : arr) {
+        const std::string name = tm.at("name").as_str();
+        if (name.rfind("model.visual.", 0) == 0 || name.rfind("mtp.", 0) == 0) continue;
+        if (name.size() > 18 &&
+            (name.ends_with(".layer_multipliers") || name.ends_with(".ngram_heads_offsets") ||
+             name.ends_with(".ngram_heads_vocab_sizes"))) {
+            continue;
+        }
+        const std::string mode_name = tm.at("mode_name").as_str();
+        const double s_global = tm.has("s_global") ? tm.at("s_global").as_double(1.0) : 1.0;
+        std::vector<int64_t> lshape;
+        for (const auto& d : tm.at("logical_shape").arr) lshape.push_back(d.as_int());
+        std::unordered_map<std::string, const JsonVal*> bmap;
+        for (const auto& b : tm.at("blobs").arr) bmap[b.at("name").as_str()] = &b;
+        const bool has_em = tm.has("extra_meta") && tm.at("extra_meta").type == JsonVal::Object;
+        const std::string storage = (has_em && tm.at("extra_meta").has("storage"))
+                                        ? tm.at("extra_meta").at("storage").as_str()
+                                        : "";
+
+        auto mk_blob_view = [&](const JsonVal* b) -> TensorView {
+            TensorView tv;
+            const uint64_t off = payload_base + (uint64_t)b->at("rel_offset").as_int();
+            tv.data = ptr + off;
+            tv.nbytes = (size_t)b->at("nbytes").as_int();
+            tv.dtype = map_dtype(b->at("dtype").as_str());
+            for (const auto& d : b->at("shape").arr) tv.shape.push_back(d.as_int());
+            tv.file_idx = file_idx;
+            tv.file_off = off;
+            return tv;
+        };
+
+        // 1. PLE GateRQ 4-bit shards -> zero-copy mmap views
+        if (name.find("ngram_embedding.shard_") != std::string::npos) {
+            if (bmap.count("w_packed") && bmap.count("w_scales")) {
+                tensors_[name + ".frk1_w_packed"] = mk_blob_view(bmap["w_packed"]);
+                tensors_[name + ".frk1_w_scales"] = mk_blob_view(bmap["w_scales"]);
+                ++registered_ple;
+            }
+            continue;
+        }
+
+        // 2. 3D Routed MoE experts -> zero-copy packed mmap views for direct GPU upload
+        if (name.find(".mlp.experts.") != std::string::npos) {
+            if (mode_name == "MODE_N_NVFP4" && bmap.count("w_packed") && bmap.count("w_scales")) {
+                tensors_[name + ".frk1_w_packed"] = mk_blob_view(bmap["w_packed"]);
+                tensors_[name + ".frk1_w_scales"] = mk_blob_view(bmap["w_scales"]);
+                metadata_[name + ".frk1_mode"] = "nvfp4";
+                metadata_[name + ".frk1_s_global"] = std::to_string(s_global);
+                ++registered_exp;
+                continue;
+            }
+            if (storage == "fp8_row" && bmap.count("w_fp8") && bmap.count("w_scales")) {
+                tensors_[name + ".frk1_w_fp8"] = mk_blob_view(bmap["w_fp8"]);
+                tensors_[name + ".frk1_w_scales"] = mk_blob_view(bmap["w_scales"]);
+                metadata_[name + ".frk1_mode"] = "fp8_row";
+                ++registered_exp;
+                continue;
+            }
+        }
+
+        // 3. Non-expert tensors -> direct mmap view for raw, or decoded BF16 buffer
+        if (storage == "raw" && !tm.at("blobs").arr.empty()) {
+            const JsonVal* b0 = &tm.at("blobs").arr[0];
+            TensorView tv = mk_blob_view(b0);
+            tv.shape = lshape;
+            // Convert FP32 routers/weights to BF16 (keep A_log & dt_bias in FP32) for Qwen4Engine fused BF16 loaders
+            if (tv.dtype == "F32" && name.find("A_log") == std::string::npos && name.find("dt_bias") == std::string::npos) {
+                const size_t n = tv.nbytes / 4;
+                owned_bufs_.emplace_back(n * 2);
+                const float* src_f = reinterpret_cast<const float*>(tv.data);
+                uint16_t* dst_b = reinterpret_cast<uint16_t*>(owned_bufs_.back().data());
+                for (size_t i = 0; i < n; ++i) dst_b[i] = frk1::f32_to_bf16_rn(src_f[i]);
+                tv.data = owned_bufs_.back().data();
+                tv.nbytes = n * 2;
+                tv.dtype = "BF16";
+                tv.file_idx = kOwnedHostFile;
+                tv.file_off = 0;
+            }
+            tensors_[name] = std::move(tv);
+            continue;
+        }
+
+        size_t nelems = 1;
+        for (int64_t d : lshape) nelems *= (size_t)d;
+        owned_bufs_.emplace_back(nelems * 2);
+        uint16_t* dst = reinterpret_cast<uint16_t*>(owned_bufs_.back().data());
+
+        if (storage == "fp8_row" && bmap.count("w_fp8") && bmap.count("w_scales")) {
+            const TensorView v_w = mk_blob_view(bmap["w_fp8"]);
+            const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            const size_t rows = (size_t)lshape[0];
+            const size_t cols = nelems / std::max<size_t>(1, rows);
+            frk1::decode_fp8_row_to_bf16(v_w.data, reinterpret_cast<const float*>(v_s.data), rows, cols, dst);
+        } else if (mode_name == "MODE_N_NVFP4" && bmap.count("w_packed") && bmap.count("w_scales")) {
+            const TensorView v_p = mk_blob_view(bmap["w_packed"]);
+            const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            const size_t rows = (size_t)lshape[0];
+            const size_t cols = nelems / std::max<size_t>(1, rows);
+            frk1::decode_nvfp4_to_bf16(v_p.data, v_s.data, (float)s_global, rows, cols, dst);
+        } else if (mode_name == "ZIPF_MCKP_VOCAB") {
+            const auto& em = tm.at("extra_meta");
+            const auto& offs = em.at("tier_offsets").arr;
+            const size_t o0 = (size_t)offs[0].as_int();
+            const size_t o1 = (size_t)offs[1].as_int();
+            const size_t o2 = (size_t)offs[2].as_int();
+            const bool t0_fp8 = em.has("tier0_dtype") && em.at("tier0_dtype").as_str() == "fp8";
+            const bool t1_nv  = !em.has("tier1_mode") || em.at("tier1_mode").as_str() == "nvfp4";
+            const size_t t1_gs = em.has("tier1_group_size") ? (size_t)em.at("tier1_group_size").as_int() : 16;
+            const TensorView v_perm = mk_blob_view(bmap["perm"]);
+            const TensorView v_t0w  = mk_blob_view(bmap["tier0_weight"]);
+            const float* t0_sc = bmap.count("tier0_scales") ? reinterpret_cast<const float*>(mk_blob_view(bmap["tier0_scales"]).data) : nullptr;
+            const uint8_t* t1_p = bmap.count("tier1_packed") ? mk_blob_view(bmap["tier1_packed"]).data : nullptr;
+            const uint8_t* t1_s = bmap.count("tier1_scales") ? mk_blob_view(bmap["tier1_scales"]).data : nullptr;
+            frk1::decode_zipf_mckp_vocab_to_bf16(
+                (size_t)lshape[0], (size_t)lshape[1],
+                reinterpret_cast<const int32_t*>(v_perm.data),
+                o0, o1, o2, v_t0w.data, t0_sc, t0_fp8,
+                t1_p, t1_s, (float)s_global, t1_nv, t1_gs, dst
+            );
+        } else if (mode_name == "MODE_N_INT4_G128" && bmap.count("w_packed") && bmap.count("w_scales")) {
+            const TensorView v_p = mk_blob_view(bmap["w_packed"]);
+            const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            const size_t rows = (size_t)lshape[0];
+            const size_t cols = nelems / std::max<size_t>(1, rows);
+            const size_t gs = tm.has("group_size") ? (size_t)tm.at("group_size").as_int() : 128;
+            for (size_t r = 0; r < rows; ++r) {
+                frk1::decode_int4_uint4b8_row_to_bf16(
+                    v_p.data + r * (cols >> 1),
+                    reinterpret_cast<const uint16_t*>(v_s.data) + r * (cols / gs),
+                    cols, gs, dst + r * cols
+                );
+            }
+        } else {
+            owned_bufs_.pop_back();
+            continue;
+        }
+
+        TensorView tv;
+        tv.data = owned_bufs_.back().data();
+        tv.nbytes = nelems * 2;
+        tv.dtype = "BF16";
+        tv.shape = lshape;
+        tv.file_idx = kOwnedHostFile;
+        tv.file_off = 0;
+        tensors_[name] = std::move(tv);
+        ++decoded_non_exp;
+    }
+    std::fprintf(stderr, "[FRK1] Opened %s (%.2f GiB): %zu spine decoded, %zu expert slabs zero-copy, %zu PLE shards\n",
+                 path.c_str(), (double)fsz / (1024.0 * 1024.0 * 1024.0),
+                 decoded_non_exp, registered_exp, registered_ple);
 }
 
 void SafetensorsStore::open_file(const std::string& path) {

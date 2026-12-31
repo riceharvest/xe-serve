@@ -7447,6 +7447,25 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     // Load the host N-gram PLE table. Flat XE4NGR1 files remain the lowest-latency path;
     // ngram_embedding.safetensors is the native zero-conversion EXL3 sidecar (row128/row160,
     // monolithic or shard_N.trellis) and is auto-discovered with them.
+    // Frank (model.frk1) embeds its 128-shard GateRQ 4-bit PLE table directly inside model.frk1.
+    const bool is_frk1_model = st.metadata().count("frk1_format") != 0;
+    if (is_frk1_model) {
+        if (mod_frk1_ == nullptr) {
+            mod_frk1_ = l0_.load_module(kernel_dir_, "qwen4_frk1_nvfp4",
+                "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+            k_frk1_nvfp4_w13_ = l0_.get_kernel(mod_frk1_, "q4_frk1_nvfp4_w13_swiglu");
+            k_frk1_nvfp4_w2_  = l0_.get_kernel(mod_frk1_, "q4_frk1_nvfp4_w2");
+            k_frk1_fp8_w13_   = l0_.get_kernel(mod_frk1_, "q4_frk1_fp8_w13_swiglu");
+            k_frk1_fp8_w2_    = l0_.get_kernel(mod_frk1_, "q4_frk1_fp8_w2");
+        }
+        const uint64_t ng_base = tc.has("ngram_vocab_size_base")
+            ? (uint64_t)tc.at("ngram_vocab_size_base").as_int() : 10000000ULL;
+        const int ng_seed = tc.has("seed") ? (int)tc.at("seed").as_int() : 10007;
+        ngram_table_.load_frk1(st.metadata().at("frk1_path"), st, cfg_.ple_layer_idx,
+                               cfg_.vocab_size, cfg_.ngram_size, cfg_.heads_per_ngram,
+                               ng_base, ng_seed, cfg_.eos_token_id, cfg_.ple_embed_dim);
+        ngram_table_.check_geometry(cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
+    } else {
     std::string ng_p = ngram_path;
     if (ng_p.empty()) {
         for (const char* cand : {"ngram_lm4_row160.bin", "ngram_int8_row160.bin", "ngram_lm4.bin",
@@ -7489,6 +7508,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         ngram_table_.flat.head_dim = geo.head_dim;
     }
     ngram_table_.check_geometry(cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
+    }
 
     // Precompute Hadamard signs for every projection-input width the checkpoint can reference.
     // The rotations are block-local (normally 128-wide), so the sign vector itself need not be a
@@ -8021,6 +8041,36 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
         if (E == 0) {
             // nothing routed
+        } else if (st.metadata().count(lp + ".mlp.experts.gate_up_proj.frk1_mode") != 0) {
+            const std::string gu_p = lp + ".mlp.experts.gate_up_proj";
+            const std::string dn_p = lp + ".mlp.experts.down_proj";
+            const std::string gu_mode = st.metadata().at(gu_p + ".frk1_mode");
+            const std::string dn_mode = st.metadata().at(dn_p + ".frk1_mode");
+            auto& fm = lw.frk1_moe;
+            fm.active = true;
+            fm.gu_is_fp8 = (gu_mode == "fp8_row");
+            fm.dn_is_fp8 = (dn_mode == "fp8_row");
+            fm.E = E;
+            fm.I = I_moe;
+            fm.H = H;
+            const auto& tv_gu_w = st.get(gu_p + (fm.gu_is_fp8 ? ".frk1_w_fp8" : ".frk1_w_packed"));
+            const auto& tv_gu_s = st.get(gu_p + ".frk1_w_scales");
+            const auto& tv_dn_w = st.get(dn_p + (fm.dn_is_fp8 ? ".frk1_w_fp8" : ".frk1_w_packed"));
+            const auto& tv_dn_s = st.get(dn_p + ".frk1_w_scales");
+            fm.gu_w = l0_.alloc_device(tv_gu_w.nbytes, 64);
+            fm.gu_s = l0_.alloc_device(tv_gu_s.nbytes, 64);
+            fm.dn_w = l0_.alloc_device(tv_dn_w.nbytes, 64);
+            fm.dn_s = l0_.alloc_device(tv_dn_s.nbytes, 64);
+            weight_stream.upload(st, tv_gu_w, fm.gu_w);
+            weight_stream.upload(st, tv_gu_s, fm.gu_s);
+            weight_stream.upload(st, tv_dn_w, fm.dn_w);
+            weight_stream.upload(st, tv_dn_s, fm.dn_s);
+            if (!fm.gu_is_fp8) fm.gu_sg = std::stof(st.metadata().at(gu_p + ".frk1_s_global"));
+            if (!fm.dn_is_fp8) fm.dn_sg = std::stof(st.metadata().at(dn_p + ".frk1_s_global"));
+            lw.exp_gate_up = {};
+            lw.exp_gate_up.E = E; lw.exp_gate_up.K = H; lw.exp_gate_up.N = 2 * I_moe;
+            lw.exp_down = {};
+            lw.exp_down.E = E; lw.exp_down.K = I_moe; lw.exp_down.N = H;
         } else if (is_xefitq() && XeFitqV4Linear::has_layer(st, lp + ".mlp.experts.0.gate_proj")) {
             qwen4_load_xefitq_moe_layer(l0_, st, *xefitq_, l,
                                         lp + ".mlp.experts", E, H, I_moe,
@@ -11152,6 +11202,32 @@ void Qwen4Engine::launch_exl3_moe_input_gu_f16(void* x, void* suh_g, void* suh_u
         l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(K / 128), (uint32_t)rows, 1u, 16u, 1u, 1u,
                    x, suh_g, suh_u, ids, perm, out_g, out_u, rows, K, E, in_div);
     }
+}
+
+void Qwen4Engine::launch_frk1_moe(const Q4LayerWeights& lw, void* x, void* out, int M, const void* ids_p) {
+    const auto& fm = lw.frk1_moe;
+    const int top_k = cfg_.top_k;
+    const uint32_t P = (uint32_t)(M * top_k);
+    const uint32_t gx_w13 = (uint32_t)((fm.I + 3) / 4);
+    const uint32_t gx_w2  = (uint32_t)((fm.H + 3) / 4);
+    if (fm.gu_is_fp8) {
+        l0_.launch(k_frk1_fp8_w13_, gx_w13, P, 1u, 64u, 1u, 1u,
+                   x, ids_p, fm.gu_w, fm.gu_s, d_exp_act_, fm.I, fm.H, top_k);
+    } else {
+        const float gu_sc = fm.gu_sg * 4194304.0f;
+        l0_.launch(k_frk1_nvfp4_w13_, gx_w13, P, 1u, 64u, 1u, 1u,
+                   x, ids_p, fm.gu_w, fm.gu_s, gu_sc, d_exp_act_, fm.I, fm.H, top_k);
+    }
+    if (fm.dn_is_fp8) {
+        l0_.launch(k_frk1_fp8_w2_, gx_w2, P, 1u, 64u, 1u, 1u,
+                   d_exp_act_, ids_p, fm.dn_w, fm.dn_s, d_exp_out_, fm.H, fm.I);
+    } else {
+        const float dn_sc = fm.dn_sg * 4194304.0f;
+        l0_.launch(k_frk1_nvfp4_w2_, gx_w2, P, 1u, 64u, 1u, 1u,
+                   d_exp_act_, ids_p, fm.dn_w, fm.dn_s, dn_sc, d_exp_out_, fm.H, fm.I);
+    }
+    l0_.launch(k_moe_red_sh_, (uint32_t)(((fm.H + 7) / 8 + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+               d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, fm.H, top_k);
 }
 
 void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1,
@@ -14559,7 +14635,12 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                                   lw.lora[(size_t)qwen4_lora_module_index(Qwen4LoraModule::MoeOut)].active();
     if (mc) {
         if (M > step_decode_rows_) {
-            if (eg.is_exl3) {
+            if (lw.frk1_moe.active) {
+        launch_frk1_moe(lw, x, out, M, ids_p);
+        return;
+    }
+
+    if (eg.is_exl3) {
                 moe_cache_prefill_exl3(lw, x, M, ed.K);
                 if ((H & 7) == 0 && k_moe_red_sh_ != nullptr) {
                     l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
@@ -14576,6 +14657,11 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             return;
         }
         moe_cache_wait_loads(); // the routed kernels below read the slots the copy engine just filled
+    }
+
+    if (lw.frk1_moe.active) {
+        launch_frk1_moe(lw, x, out, M, ids_p);
+        return;
     }
 
     if (eg.is_exl3) {

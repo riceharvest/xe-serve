@@ -202,6 +202,21 @@ struct Q4LoraDevProj {
     bool active() const { return rank > 0; }
 };
 
+struct Q4Frk1MoeLayer {
+    bool active = false;
+    bool gu_is_fp8 = false;
+    bool dn_is_fp8 = false;
+    void* gu_w = nullptr;
+    void* gu_s = nullptr;
+    float gu_sg = 1.0f;
+    void* dn_w = nullptr;
+    void* dn_s = nullptr;
+    float dn_sg = 1.0f;
+    int E = 0;
+    int I = 0;
+    int H = 0;
+};
+
 struct Q4LayerWeights {
     bool is_linear = false;
     Q4HyperConn attn_hc;
@@ -260,6 +275,7 @@ struct Q4LayerWeights {
     Q4MoE exp_gate_up;              // [256, H -> 1024]; with EXL3: gate_proj [256, H -> 512]; with MoE cache: [K slots, ...]
     Q4MoE exp_exl3_up;              // Native EXL3 only: up_proj [256, H -> 512]
     Q4MoE exp_down;                 // [256, 512 -> H]; with a MoE cache: [K slots, ...] and E == K
+    Q4Frk1MoeLayer frk1_moe;        // Native Frank FRK1 NVFP4 / FP8-row MoE experts
     int moe_cache_idx = -1;         // index into Qwen4Engine::moe_classes_ when this layer's experts are cached, else -1
     int moe_local = 0;              // this layer's index inside that class (the planner's `layer`)
     int moe_layer = -1;             // model layer index (layer 0 marks the start of a forward call)
@@ -452,6 +468,12 @@ public:
     // OpenCL Modules & Kernels
     ze_module_handle_t mod_ops_ = nullptr;
     ze_module_handle_t mod_ops_128_ = nullptr;
+    ze_module_handle_t mod_frk1_ = nullptr;
+    ze_kernel_handle_t k_frk1_nvfp4_w13_ = nullptr;
+    ze_kernel_handle_t k_frk1_nvfp4_w2_  = nullptr;
+    ze_kernel_handle_t k_frk1_fp8_w13_   = nullptr;
+    ze_kernel_handle_t k_frk1_fp8_w2_    = nullptr;
+    void launch_frk1_moe(const Q4LayerWeights& lw, void* x, void* out, int M, const void* ids_p);
     ze_module_handle_t mod_gdn_ = nullptr;
     ze_module_handle_t mod_q4_  = nullptr;
     ze_module_handle_t mod_q4_128_  = nullptr;

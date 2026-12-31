@@ -202,25 +202,6 @@ struct Q4LoraDevProj {
     bool active() const { return rank > 0; }
 };
 
-struct Q4Frk1MoeLayer {
-    bool active = false;
-    bool gu_is_fp8 = false;
-    bool dn_is_fp8 = false;
-    void* gu_w = nullptr;
-    void* gu_s = nullptr;
-    size_t gu_w_bytes = 0;
-    size_t gu_s_bytes = 0;
-    float gu_sg = 1.0f;
-    void* dn_w = nullptr;
-    void* dn_s = nullptr;
-    size_t dn_w_bytes = 0;
-    size_t dn_s_bytes = 0;
-    float dn_sg = 1.0f;
-    int E = 0;
-    int I = 0;
-    int H = 0;
-};
-
 struct Q4LayerWeights {
     bool is_linear = false;
     Q4HyperConn attn_hc;
@@ -472,30 +453,12 @@ public:
     // OpenCL Modules & Kernels
     ze_module_handle_t mod_ops_ = nullptr;
     ze_module_handle_t mod_ops_128_ = nullptr;
-    ze_module_handle_t mod_frk1_ = nullptr;
-    ze_module_handle_t mod_frk1_128_ = nullptr;
-    ze_kernel_handle_t k_frk1_nvfp4_w13_ = nullptr;
-    ze_kernel_handle_t k_frk1_nvfp4_w2_red_sh_ = nullptr;
-    ze_kernel_handle_t k_frk1_nvfp4_w2_  = nullptr;
-    ze_kernel_handle_t k_frk1_fp8_w13_   = nullptr;
-    ze_kernel_handle_t k_frk1_fp8_w2_red_sh_ = nullptr;
-    ze_kernel_handle_t k_frk1_fp8_w2_    = nullptr;
-    ze_kernel_handle_t k_frk1_gather_x_  = nullptr;
-    ze_kernel_handle_t k_frk1_nvfp4_w13_xmx_ = nullptr;
-    ze_kernel_handle_t k_frk1_nvfp4_w2_xmx_  = nullptr;
-    ze_kernel_handle_t k_frk1_fp8_w13_xmx_   = nullptr;
-    ze_kernel_handle_t k_frk1_fp8_w2_xmx_    = nullptr;
+    ze_module_handle_t mod_frk1_ = nullptr, mod_frk1_128_ = nullptr;
+    ze_kernel_handle_t k_frk1_nvfp4_w13_ = nullptr, k_frk1_nvfp4_w2_red_sh_ = nullptr, k_frk1_nvfp4_w2_ = nullptr, k_frk1_fp8_w13_ = nullptr, k_frk1_fp8_w2_red_sh_ = nullptr, k_frk1_fp8_w2_ = nullptr, k_frk1_mc_w13_ = nullptr, k_frk1_mc_w2_red_sh_ = nullptr, k_frk1_mc_w2_ = nullptr, k_frk1_gather_x_ = nullptr;
+    ze_kernel_handle_t k_frk1_nvfp4_w13_xmx_ = nullptr, k_frk1_nvfp4_w2_xmx_ = nullptr, k_frk1_fp8_w13_xmx_ = nullptr, k_frk1_fp8_w2_xmx_ = nullptr, k_frk1_mc_w13_xmx_ = nullptr, k_frk1_mc_w2_xmx_ = nullptr;
     void launch_frk1_moe(const Q4LayerWeights& lw, void* x, void* out, int M, const void* ids_p);
-    ze_module_handle_t mod_gdn_ = nullptr;
-    ze_module_handle_t mod_q4_  = nullptr;
-    ze_module_handle_t mod_q4_128_  = nullptr;
-    ze_module_handle_t mod_q4m_ = nullptr;
-    ze_module_handle_t mod_q4m128_ = nullptr;
-    ze_module_handle_t mod_dpas_ = nullptr;
-    ze_module_handle_t mod_dec_  = nullptr;
-    ze_module_handle_t mod_x3_   = nullptr;
-    ze_module_handle_t mod_x3_128_ = nullptr;
-    ze_module_handle_t mod_vis_ = nullptr, mod_p2p_mbox_ = nullptr;
+    ze_module_handle_t mod_gdn_ = nullptr, mod_q4_ = nullptr, mod_q4_128_ = nullptr, mod_q4m_ = nullptr, mod_q4m128_ = nullptr;
+    ze_module_handle_t mod_dpas_ = nullptr, mod_dec_ = nullptr, mod_x3_ = nullptr, mod_x3_128_ = nullptr, mod_vis_ = nullptr, mod_p2p_mbox_ = nullptr;
 
     // Packed INT4 KV cache (qwen4_kv_int4.cl), loaded only for --kv-quant int4.
     // Store and decode kernels come from the 128-GRF build, the XMX prefill from the 256-GRF build.
@@ -1536,10 +1499,7 @@ public:
     void ue_reset_forward();
     void ue_enqueue_popcount_clear();
     void ue_finish_forward(int M, bool is_verify);
-    int*  h_slot_ids_ = nullptr;          // pinned [P_max]
-    int*  h_moe_perm_ = nullptr;          // pinned [P_max] prefill: sorted row -> pair
-    int*  h_moe_tiles_ = nullptr;         // pinned [max_tiles * 3] prefill: (slot, start, len)
-    int*  h_moe_nt_ = nullptr;            // pinned [64] prefill: tiles per wave
+    int* h_slot_ids_ = nullptr, *h_moe_perm_ = nullptr, *h_moe_inv_perm_ = nullptr, *h_moe_tiles_ = nullptr, *h_moe_nt_ = nullptr;
     std::vector<MoeWave> moe_waves_;
     MoeRouteDump moe_route_dump_;         // XE_MOE_ROUTE_DUMP=<path>: router ids per decode step and layer (off: one bool test per layer)
     // --moe-kv-lend: the slab of class moe_lend_class_ is elastic; the lender sizes the slots borrowed from the unified KV pool.
@@ -2035,6 +1995,7 @@ private:
                                        bool all_f16, bool use_t32,
                                        int sg_slot, int su_slot, int sd_slot);
     void moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int M, int I);
+    void moe_cache_prefill_frk1(const Q4LayerWeights& lw, void* x, void* out, int M);
     // Tile GEMM kernel of one XeBit3 / XeBit4 routed projection. The bucket pass emits a single
     // tile size for both projections, so a tile is only used when each projection has a kernel
     // for it.

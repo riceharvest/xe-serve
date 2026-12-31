@@ -5,6 +5,7 @@
 // Zero-copy host-mmap 4-bit GateRQ PLE table embedded inside Frank (model.frk1).
 // Implements the exact same hash & gather contract as Qwen4NgramTable with 0 B GPU VRAM.
 
+#include "env_flag.hpp"
 #include "frk1_codec.hpp"
 #include "qwen4_ngram.hpp"
 #include "safetensors.hpp"
@@ -200,10 +201,7 @@ public:
         // Prefault ONLY the GateRQ PLE shard byte ranges into reclaimable Linux page cache when
         // sufficient free RAM exists (leaves >= 6 GiB headroom, zero mlock OOM risk, eliminates
         // the ~5 ms/tok demand-fault penalty on cold mmap-random reads!).
-        const bool no_prefault = [] {
-            const char* v = std::getenv("XE_NO_RAM_PREFAULT");
-            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
-        }();
+        const bool no_prefault = env_flag_on("XE_NO_RAM_PREFAULT");
         uint64_t mem_avail_bytes = 0;
         {
             std::ifstream mf("/proc/meminfo");

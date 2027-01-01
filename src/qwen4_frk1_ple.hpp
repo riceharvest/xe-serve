@@ -9,6 +9,7 @@
 #include "frk1_codec.hpp"
 #include "qwen4_ngram.hpp"
 #include "safetensors.hpp"
+#include <level_zero/ze_api.h>
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,17 @@
 #include <vector>
 
 namespace xe2 {
+
+struct Q4Frk1Kernels {
+    ze_module_handle_t mod = nullptr, mod_128 = nullptr;
+    ze_kernel_handle_t nvfp4_w13 = nullptr, nvfp4_w2_red_sh = nullptr, nvfp4_w2 = nullptr;
+    ze_kernel_handle_t fp8_w13 = nullptr, fp8_w2_red_sh = nullptr, fp8_w2 = nullptr;
+    ze_kernel_handle_t mc_w13 = nullptr, mc_w2_red_sh = nullptr, mc_w2 = nullptr;
+    ze_kernel_handle_t gather_x = nullptr;
+    ze_kernel_handle_t nvfp4_w13_xmx = nullptr, nvfp4_w2_xmx = nullptr;
+    ze_kernel_handle_t fp8_w13_xmx = nullptr, fp8_w2_xmx = nullptr;
+    ze_kernel_handle_t mc_w13_xmx = nullptr, mc_w2_xmx = nullptr;
+};
 
 struct Qwen4Frk1PleShard {
     uint64_t row_lo = 0;
@@ -130,10 +142,15 @@ public:
                         int ple_layer_idx, int vocab_size, int ngram_size, int hpn,
                         uint64_t ngram_vocab_base, int seed, int64_t eos_id, int ple_embed_dim) {
         close();
-        fd_ = ::open(frk1_path.c_str(), O_RDONLY);
+        fd_ = open(frk1_path.c_str(), O_RDONLY);
         if (fd_ < 0) throw std::runtime_error("Cannot open FRK1 for PLE mmap: " + frk1_path);
+#if defined(_WIN32)
+        struct _stat64 sb{};
+        if (_fstat64(fd_, &sb) != 0) { close(); throw std::runtime_error("fstat failed: " + frk1_path); }
+#else
         struct stat sb{};
         if (fstat(fd_, &sb) != 0) { close(); throw std::runtime_error("fstat failed: " + frk1_path); }
+#endif
         fsz_ = (size_t)sb.st_size;
         base_ = mmap(nullptr, fsz_, PROT_READ, MAP_PRIVATE, fd_, 0);
         if (base_ == MAP_FAILED) { base_ = nullptr; close(); throw std::runtime_error("mmap failed: " + frk1_path); }

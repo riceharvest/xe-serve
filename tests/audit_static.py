@@ -26,6 +26,7 @@ Catches:
 19. Intel IGC intel_sub_group_2d_block_{write,read} vector-pointer cast miscompile hazard (libigc2 2.28.4 / ze_info 1.73).
 20. Raw host sleep gate across src/** (sleep_for/sleep_until/usleep/nanosleep outside the audited pidfd fallback).
 21. Raw zeMemFree / zeMemAllocDevice gate across src/** (must route through L0Runtime so kernel_dispatch_cache_ is always invalidated).
+22. No std::string construction from env_str(), which returns nullptr when the variable is unset.
 """
 import argparse
 import ast
@@ -513,6 +514,7 @@ def check_kernel_abi():
             st = var_struct_type[m_mh.group(1)]
             cands = set()
             cands.update(struct_field_amap.get((st, "dec"), set()))
+            cands.update(struct_field_kmap.get((st, "dec_b2"), set()))
             cands.update(struct_field_kmap.get((st, "dec_b3"), set()))
             if cands:
                 return cands
@@ -1915,6 +1917,34 @@ def check_math_family_consistency(kernels_dir=None):
     print(f"[PASS] OpenCL parity-family math consistency ({len(families)} tagged families, 0 mismatches)")
 
 
+def check_no_null_env_str_to_std_string():
+    """Gate 22: env_str() returns nullptr when unset; std::string(nullptr) throws in libstdc++."""
+    pat = re.compile(
+        r"std::string\s*(?:\w+\s*)?=\s*(?:xe2::)?env_str\s*\("
+        r"|std::string\s*\(\s*(?:xe2::)?env_str\s*\("
+    )
+    bad = []
+    src_root = os.path.join(ROOT, "src")
+    for dirpath, _dirnames, filenames in os.walk(src_root):
+        for fn in filenames:
+            if not fn.endswith((".cpp", ".hpp", ".h")):
+                continue
+            path = os.path.join(dirpath, fn)
+            rel = os.path.relpath(path, ROOT)
+            with open(path, errors="ignore") as f:
+                for ln, line in enumerate(f, 1):
+                    stripped = line.split("//", 1)[0]
+                    if pat.search(stripped):
+                        bad.append(f"{rel}:{ln}: {line.strip()}")
+    if bad:
+        raise AssertionError(
+            "std::string constructed from env_str() (nullptr when unset):\n  "
+            + "\n  ".join(bad)
+            + "\nUse xe2::env_string() so unset/empty maps to \"\"."
+        )
+    print("[PASS] No std::string construction from env_str() nullptr")
+
+
 def check_skill_budget(skills_dir=None, max_kb=None):
     """Enforce active skills/**/*.md stays compact and all 3 elemental skills exist."""
     import json
@@ -1950,6 +1980,69 @@ def check_skill_budget(skills_dir=None, max_kb=None):
             "Move reference material to docs/reference/ or docs/models/."
         )
     print(f"[PASS] Active skills budget ({len(md_files)} files, {total_kb:.1f}/{max_kb:.1f} KB, 3 elemental skills present)")
+
+
+def check_host_cache_centralized():
+    """Fail when cache, temp, or shared-memory creation bypasses the host-cache helper.
+
+    Production C++ lives in src/. Python tools and kernel-build scripts are scanned too.
+    tests/ is excluded: CPU fixtures create short-lived files and are not a serve leak path.
+    """
+    allow = {
+        # Helper implementations. All other production call sites must go through these.
+        "src/xe_host_cache.hpp": "C++ helper owns shm_open, mkstemp, tmpfs checks, and cache roots",
+        "tools/xe_host_cache.py": "Python helper owns tempfile.mkstemp and cache-root selection",
+        # Recommendation text prints a default profile path; it does not create the file.
+        "src/hardware_recommend.hpp": "printed --moe-hot-profile default path, not a cache write",
+        # MAP_SHARED is the mmap flag constant, not a shared-memory object.
+        "src/platform_compat.hpp": "Windows mmap flag constant MAP_SHARED",
+        # Read-only checkpoint mapping of an existing Engram table.
+        "src/hy41_engram.cpp": "MAP_SHARED read of an existing checkpoint file, not a new cache",
+        # io_uring rings are kernel mappings of an already-open ring fd.
+        "src/dsv41_engram_coalesce.hpp": "MAP_SHARED io_uring ring mmap, not a host cache file",
+    }
+    banned = re.compile(
+        r"\bshm_open\s*\(|\bmemfd_create\s*\(|\bmkstemp\s*\(|\bmkostemp\s*\(|\btmpfile\s*\(|"
+        r"tempfile\.mkstemp|/dev/shm|XDG_CACHE_HOME|XDG_RUNTIME_DIR|XDG_DATA_HOME|\bTMPDIR\b|"
+        r"[\"']/tmp/|\.cache/"
+    )
+    roots = [os.path.join(ROOT, name) for name in ("src", "tools", "scripts", "kernels")]
+    bad = []
+    scanned = 0
+    for base in roots:
+        if not os.path.isdir(base):
+            continue
+        for dirpath, _dirnames, filenames in os.walk(base):
+            for fn in filenames:
+                if os.path.splitext(fn)[1] not in {".cpp", ".hpp", ".h", ".c", ".py", ".sh"}:
+                    continue
+                path = os.path.join(dirpath, fn)
+                rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
+                if rel in allow:
+                    continue
+                text = open(path, encoding="utf-8", errors="replace").read()
+                text = re.sub(r"//.*?$|/\*.*?\*/", "", text, flags=re.M | re.S)
+                text = re.sub(r"(?m)^\s*#.*$", "", text)
+                scanned += 1
+                for i, line in enumerate(text.splitlines(), 1):
+                    if banned.search(line):
+                        bad.append(f"{rel}:{i}: {line.strip()[:160]}")
+    if bad:
+        raise AssertionError(
+            "host cache/temp/shm creation outside src/xe_host_cache.hpp or tools/xe_host_cache.py:\n  "
+            + "\n  ".join(bad[:40])
+        )
+    # The kernel Docker stage copies only kernels/ plus this helper. Without the
+    # COPY and the dockerignore allowlist, BUILD_KERNELS=local fails before ocloc.
+    build_all = open(os.path.join(ROOT, "kernels", "build_all.sh"), encoding="utf-8", errors="replace").read()
+    if "xe_host_cache" in build_all:
+        df_txt = open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8", errors="replace").read()
+        ignore_txt = open(os.path.join(ROOT, ".dockerignore"), encoding="utf-8", errors="replace").read()
+        if "COPY tools/xe_host_cache.py" not in df_txt:
+            raise AssertionError("Dockerfile kernels stage must COPY tools/xe_host_cache.py")
+        if "!tools/xe_host_cache.py" not in ignore_txt:
+            raise AssertionError(".dockerignore must re-include tools/xe_host_cache.py for the kernel build")
+    print(f"[PASS] Host cache centralization gate ({scanned} files, {len(allow)} allowlisted)")
 
 
 if __name__ == "__main__":
@@ -1993,5 +2086,7 @@ if __name__ == "__main__":
     check_slm_reduction_result_slot()
     check_qwen4_slot_tables_sized()
     check_math_family_consistency()
+    check_no_null_env_str_to_std_string()
     check_skill_budget()
+    check_host_cache_centralized()
     print("ALL STATIC STABILITY GATES PASSED!")

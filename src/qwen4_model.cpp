@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen4_model.hpp"
+#include "xe_host_cache.hpp"
+#include "env_num.hpp"
 #include "qwen4_kv_block_table.hpp"
 #include "host_util.hpp"
 #include "host_pin_budget.hpp"
@@ -599,59 +601,6 @@ static void quantize_bf16_to_int8_rows(const uint16_t* src, int N, int K,
                     if (q > 127) q = 127;
                     else if (q < -127) q = -127;
                     dst[k] = (int8_t)q;
-                }
-            }
-        });
-    }
-    for (auto& th : threads) th.join();
-}
-
-static void quantize_bf16_to_int8_g32(const uint16_t* src, int N, int K,
-                                      std::vector<int8_t>& out_q, std::vector<uint16_t>& out_s_g32) {
-    if ((N & 15) != 0 || (K & 31) != 0) {
-        throw std::runtime_error("Fail-closed BF16->INT8-g32 requires N % 16 == 0 and K % 32 == 0");
-    }
-    const int k32 = K / 32;
-    out_q.resize((size_t)N * K);
-    out_s_g32.resize((size_t)(N / 16) * k32 * 16);
-    int nthr = std::min(8, std::max(1, N / 64));
-    std::vector<std::thread> threads;
-    threads.reserve(nthr);
-    for (int t = 0; t < nthr; ++t) {
-        int r0 = (int)((int64_t)t * N / nthr);
-        int r1 = (int)((int64_t)(t + 1) * N / nthr);
-        threads.emplace_back([&, r0, r1]() {
-            for (int r = r0; r < r1; ++r) {
-                const uint16_t* row = src + (size_t)r * K;
-                int8_t* dst = out_q.data() + (size_t)r * K;
-                const int nb = r >> 4;
-                const int lane = r & 15;
-                for (int kb = 0; kb < k32; ++kb) {
-                    const uint16_t* grp = row + (size_t)kb * 32;
-                    float amax = 0.0f;
-                    for (int i = 0; i < 32; ++i) {
-                        uint32_t u = (uint32_t)grp[i] << 16;
-                        float v; std::memcpy(&v, &u, 4);
-                        float a = std::fabs(v);
-                        if (a > amax) amax = a;
-                    }
-                    float sc_f = std::max(amax, 1e-12f) / 127.0f;
-                    uint16_t sc_bf16 = f32_to_bf16_rn(sc_f);
-                    float sc_exact = bf16_to_f32_host(sc_bf16);
-                    if (sc_exact < 1e-12f) {
-                        sc_exact = 1e-12f;
-                        sc_bf16 = f32_to_bf16_rn(sc_exact);
-                    }
-                    out_s_g32[((size_t)nb * k32 + kb) * 16 + lane] = sc_bf16;
-                    float inv = 1.0f / sc_exact;
-                    for (int i = 0; i < 32; ++i) {
-                        uint32_t u = (uint32_t)grp[i] << 16;
-                        float v; std::memcpy(&v, &u, 4);
-                        int q = (int)std::lrintf(v * inv);
-                        if (q > 127) q = 127;
-                        else if (q < -127) q = -127;
-                        dst[(size_t)kb * 32 + i] = (int8_t)q;
-                    }
                 }
             }
         });
@@ -2245,22 +2194,24 @@ static std::string exl3_ensure_pack_file(const SafetensorsStore& st, const std::
     //   2. ${XDG_CACHE_HOME:-$HOME/.cache}/xe-serve/exl3_pack (if already valid or has free space + 1 GiB headroom)
     //   3. model_dir (same NVMe volume as checkpoint — guarantees O_DIRECT + space when / is small)
     std::string chosen_path;
-    const char* env_dir = std::getenv("XE_EXL3_PACK_CACHE_DIR");
-    if (env_dir != nullptr && env_dir[0] != '\0') {
+    std::string env_dir = env_string("XE_EXL3_PACK_CACHE_DIR");
+    if (!env_dir.empty() && xe_warn_disable_ram_cache(env_dir, "XE_EXL3_PACK_CACHE_DIR")) {
+        env_dir.clear();
+    }
+    if (!env_dir.empty()) {
+        xe_require_disk_dir(env_dir, "XE_EXL3_PACK_CACHE_DIR");
         std::filesystem::create_directories(env_dir);
         chosen_path = (std::filesystem::path(env_dir) / fname).string();
         if (!try_existing(chosen_path) && !exl3_dir_has_space(env_dir, file_need + (256ULL << 20))) {
-            throw std::runtime_error("Fail-closed: XE_EXL3_PACK_CACHE_DIR '" + std::string(env_dir) +
+            throw std::runtime_error("Fail-closed: XE_EXL3_PACK_CACHE_DIR '" + env_dir +
                                      "' lacks " + std::to_string((double)file_need / 1073741824.0).substr(0, 5) +
                                      " GiB for EXL3 XEPK Tier-3 backing file");
         }
     } else {
         std::vector<std::string> cands;
-        const char* xdg = std::getenv("XDG_CACHE_HOME");
-        const char* home = std::getenv("HOME");
-        if (xdg && xdg[0] != '\0') cands.push_back(std::string(xdg) + "/xe-serve/exl3_pack");
-        else if (home && home[0] != '\0') cands.push_back(std::string(home) + "/.cache/xe-serve/exl3_pack");
-        if (!model_dir.empty()) cands.push_back(model_dir);
+        const std::string cache_root = xe_user_cache_root();
+        if (!cache_root.empty()) cands.push_back(cache_root + "/exl3_pack");
+        if (!model_dir.empty() && !xe_path_is_ram_backed(model_dir)) cands.push_back(model_dir);
 
         // Prefer an already-built valid XEPK file in any candidate dir first.
         for (const auto& d : cands) {
@@ -3137,26 +3088,16 @@ Q4Linear load_bf16_as_int8_linear_slice(L0Runtime& l0, const SafetensorsStore& s
     return upload_bf16_rows_as_int8_vnni(l0, src, row_len, K);
 }
 
-// Parallel zero-BF16-intermediate loader for Frank (FRK1) fp8_row dense spine linears -> W8A16 INT8 VNNI.
-// Supports int8_had128 (default: 0-barrier nosplit decode + 314 TOPS W8A8 prefill + fused HC/GDN/QSA/SiLU rotations)
-// and int8_g128 (XE_FRK1_DENSE_MODE=g128: per-128-group scale, no activation rotation).
+// Parallel zero-BF16-intermediate loader for Frank (FRK1) fp8_row dense spine linears -> W8A16 int8_had128 VNNI.
 static Q4Linear load_frk1_fp8_linear_as_i8(L0Runtime& l0, const SafetensorsStore& st,
                                            const std::vector<std::string>& prefixes,
                                            int expected_K, int expected_N,
-                                           bool use_had128, const int8_t* signs_k,
+                                           const int8_t* signs_k,
                                            Exl3LoadWorkerPool* pool = nullptr) {
-    if ((expected_K & 127) != 0 || (expected_N & 15) != 0) {
-        throw std::runtime_error("Fail-closed FRK1->INT8 geometry requires K%128==0 and N%16==0 at " + prefixes[0]);
+    if ((expected_K & 127) != 0 || (expected_N & 15) != 0 || signs_k == nullptr) {
+        throw std::runtime_error("Fail-closed FRK1->int8_had128 geometry/signs mismatch at " + prefixes[0]);
     }
-    if (use_had128 && signs_k == nullptr) {
-        throw std::runtime_error("Fail-closed FRK1->int8_had128 missing signs for K=" + std::to_string(expected_K));
-    }
-    struct Part {
-        const uint8_t* w_fp8 = nullptr;
-        const float*   w_sc  = nullptr;
-        int n_off = 0;
-        int nrows = 0;
-    };
+    struct Part { const uint8_t* w_fp8; const float* w_sc; int n_off; int nrows; };
     std::vector<Part> parts;
     parts.reserve(prefixes.size());
     int n_tot = 0;
@@ -3176,82 +3117,48 @@ static Q4Linear load_frk1_fp8_linear_as_i8(L0Runtime& l0, const SafetensorsStore
     if (n_tot != expected_N) {
         throw std::runtime_error("Fail-closed FRK1 fp8_row fused N mismatch at " + prefixes[0]);
     }
-
     const int nb_tot = expected_N >> 4;
     const int kb_tot = expected_K >> 5;
-    const int g_cnt  = expected_K >> 7;
     std::vector<uint32_t> qv((size_t)nb_tot * (size_t)kb_tot * 128u);
-    std::vector<float>    sc(use_had128 ? (size_t)expected_N : (size_t)expected_N * (size_t)g_cnt);
+    std::vector<float>    sc((size_t)expected_N);
     const auto& lut = frk1::fp8_e4m3fn_lut();
-
-    auto find_part = [&](int row, const uint8_t*& w_row, float& rsc) {
-        for (const auto& pt : parts) {
-            if (row >= pt.n_off && row < pt.n_off + pt.nrows) {
-                const int lr = row - pt.n_off;
-                w_row = pt.w_fp8 + (size_t)lr * (size_t)expected_K;
-                rsc   = pt.w_sc[lr];
-                return;
-            }
-        }
-        throw std::runtime_error("FRK1 fp8_row internal row lookup error");
-    };
 
     auto work = [&](int tid, int nt) {
         const int nb0 = (nb_tot * tid) / nt;
         const int nb1 = (nb_tot * (tid + 1)) / nt;
-        std::vector<float>   rot_row((size_t)expected_K);
-        std::vector<int8_t>  q_row((size_t)expected_K);
+        std::vector<float>  rot_row((size_t)expected_K);
+        std::vector<int8_t> q_row((size_t)expected_K);
         for (int nb = nb0; nb < nb1; ++nb) {
             for (int c = 0; c < 16; ++c) {
                 const int row = nb * 16 + c;
                 const uint8_t* src_w = nullptr;
                 float rsc = 1.0f;
-                find_part(row, src_w, rsc);
-                if (use_had128) {
-                    float amax = 0.0f;
-                    for (int b = 0; b < expected_K; b += 128) {
-                        float t[128];
-                        for (int i = 0; i < 128; ++i) {
-                            t[i] = (lut[src_w[b + i]] * rsc) * (float)signs_k[b + i];
-                        }
-                        i8tiers::i8_fwht128(t);
-                        for (int i = 0; i < 128; ++i) {
-                            rot_row[b + i] = t[i];
-                            const float a = std::fabs(t[i]);
-                            if (a > amax) amax = a;
-                        }
-                    }
-                    const float s = std::max(amax, 1e-12f) / 127.0f;
-                    sc[(size_t)row] = s;
-                    const float inv = 1.0f / s;
-                    for (int k = 0; k < expected_K; ++k) {
-                        q_row[k] = i8tiers::i8_quantize_one(rot_row[k], inv);
-                    }
-                } else {
-                    for (int g = 0; g < g_cnt; ++g) {
-                        const int b = g * 128;
-                        float t[128];
-                        float amax = 0.0f;
-                        for (int i = 0; i < 128; ++i) {
-                            const float v = lut[src_w[b + i]] * rsc;
-                            t[i] = v;
-                            const float a = std::fabs(v);
-                            if (a > amax) amax = a;
-                        }
-                        const float s = std::max(amax, 1e-12f) / 127.0f;
-                        sc[(size_t)row * (size_t)g_cnt + (size_t)g] = s;
-                        const float inv = 1.0f / s;
-                        for (int i = 0; i < 128; ++i) {
-                            q_row[b + i] = i8tiers::i8_quantize_one(t[i], inv);
-                        }
+                for (const auto& pt : parts) {
+                    if (row >= pt.n_off && row < pt.n_off + pt.nrows) {
+                        const int lr = row - pt.n_off;
+                        src_w = pt.w_fp8 + (size_t)lr * (size_t)expected_K;
+                        rsc   = pt.w_sc[lr];
+                        break;
                     }
                 }
+                float amax = 0.0f;
+                for (int b = 0; b < expected_K; b += 128) {
+                    float t[128];
+                    for (int i = 0; i < 128; ++i) t[i] = (lut[src_w[b + i]] * rsc) * (float)signs_k[b + i];
+                    i8tiers::i8_fwht128(t);
+                    for (int i = 0; i < 128; ++i) {
+                        rot_row[b + i] = t[i];
+                        amax = std::max(amax, std::fabs(t[i]));
+                    }
+                }
+                const float s = std::max(amax, 1e-12f) / 127.0f;
+                sc[(size_t)row] = s;
+                const float inv = 1.0f / s;
+                for (int k = 0; k < expected_K; ++k) q_row[k] = i8tiers::i8_quantize_one(rot_row[k], inv);
                 for (int kb = 0; kb < kb_tot; ++kb) {
                     uint32_t* out = qv.data() + ((size_t)nb * (size_t)kb_tot + (size_t)kb) * 128u;
                     const int8_t* qp = q_row.data() + (size_t)kb * 32u;
-                    for (int rr = 0; rr < 8; ++rr) {
-                        std::memcpy(&out[rr * 16 + c], qp + 4 * rr, 4);
-                    }
+                    for (int rr = 0; rr < 8; ++rr) std::memcpy(&out[rr * 16 + c], qp + 4 * rr, 4);
                 }
             }
         }
@@ -3260,13 +3167,9 @@ static Q4Linear load_frk1_fp8_linear_as_i8(L0Runtime& l0, const SafetensorsStore
     else work(0, 1);
 
     Q4Linear lin;
-    lin.bits       = 8;
-    lin.group_size = use_had128 ? 0 : 128;
-    lin.had_block  = use_had128 ? 128 : 0;
-    lin.K          = expected_K;
-    lin.N          = expected_N;
-    lin.q_pack     = l0.alloc_device(qv.size() * sizeof(uint32_t), 64);
-    lin.d_row      = l0.alloc_device(sc.size() * sizeof(float), 64);
+    lin.bits = 8; lin.group_size = 0; lin.had_block = 128; lin.K = expected_K; lin.N = expected_N;
+    lin.q_pack = l0.alloc_device(qv.size() * sizeof(uint32_t), 64);
+    lin.d_row  = l0.alloc_device(sc.size() * sizeof(float), 64);
     l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));
     l0.h2d(lin.d_row,  sc.data(), sc.size() * sizeof(float));
     l0.sync();
@@ -3351,25 +3254,6 @@ Q4Linear upload_bf16_rows_as_int8_vnni(L0Runtime& l0, const uint16_t* rows, int 
     lin.d_row  = l0.alloc_device(sc.size() * sizeof(float), 64);
     l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));
     l0.h2d(lin.d_row,  sc.data(), sc.size() * sizeof(float));
-    l0.sync();
-    return lin;
-}
-
-Q4Linear upload_bf16_rows_as_int8_g32_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K) {
-    std::vector<int8_t> q;
-    std::vector<uint16_t> s_g32;
-    quantize_bf16_to_int8_g32(rows, N, K, q, s_g32);
-    Q4Linear lin;
-    lin.bits = 8;
-    lin.group_size = 32;  // runtime group-32 INT8 VNNI HC (q4_is_vnni_g32_i8)
-    lin.had_block = 0;
-    lin.K = K;
-    lin.N = N;
-    auto qv = i8tiers::i8_pack_vnni(q.data(), N, K);
-    lin.q_pack = l0.alloc_device(qv.size() * sizeof(uint32_t), 64);
-    lin.s_g32  = l0.alloc_device(s_g32.size() * sizeof(uint16_t), 64);
-    l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));
-    l0.h2d(lin.s_g32,  s_g32.data(), s_g32.size() * sizeof(uint16_t));
     l0.sync();
     return lin;
 }
@@ -6576,14 +6460,8 @@ Qwen4Engine::~Qwen4Engine() {
             }
             fm.active = false;
         }
-        // Note: mod_frk1_ / mod_frk1_128_ and k_frk1_* handles are owned and destroyed by ~L0Runtime().
-        k_frk1_nvfp4_w13_ = k_frk1_nvfp4_w2_red_sh_ = k_frk1_nvfp4_w2_ = nullptr;
-        k_frk1_fp8_w13_ = k_frk1_fp8_w2_red_sh_ = k_frk1_fp8_w2_ = nullptr;
-        k_frk1_mc_w13_ = k_frk1_mc_w2_red_sh_ = k_frk1_mc_w2_ = k_frk1_gather_x_ = nullptr;
-        k_frk1_nvfp4_w13_xmx_ = k_frk1_nvfp4_w2_xmx_ = k_frk1_fp8_w13_xmx_ = k_frk1_fp8_w2_xmx_ = nullptr;
-        k_frk1_mc_w13_xmx_ = k_frk1_mc_w2_xmx_ = nullptr;
-        mod_frk1_128_ = nullptr;
-        mod_frk1_ = nullptr;
+        // Module/kernel handles in frk1_k_ are owned and destroyed by ~L0Runtime().
+        frk1_k_ = {};
     } catch (...) {}
     if (moe_slots_ > 0 && (moe_stats_.hits.load(std::memory_order_relaxed) + moe_stats_.misses.load(std::memory_order_relaxed) +
                            moe_stats_.pre_hits.load(std::memory_order_relaxed) + moe_stats_.pre_misses.load(std::memory_order_relaxed) +
@@ -7704,32 +7582,32 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     // Frank (model.frk1) embeds its 128-shard GateRQ 4-bit PLE table directly inside model.frk1.
     const bool is_frk1_model = st.metadata().count("frk1_format") != 0;
     if (is_frk1_model) {
-        if (mod_frk1_ == nullptr) {
-            mod_frk1_ = l0_.load_module(kernel_dir_, "qwen4_frk1_nvfp4",
+        if (frk1_k_.mod == nullptr) {
+            frk1_k_.mod = l0_.load_module(kernel_dir_, "qwen4_frk1_nvfp4",
                 "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
             try {
-                mod_frk1_128_ = l0_.load_module(kernel_dir_, "qwen4_frk1_nvfp4_decode128",
+                frk1_k_.mod_128 = l0_.load_module(kernel_dir_, "qwen4_frk1_nvfp4_decode128",
                     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_FRK1_DECODE128_ONLY");
             } catch (...) {
-                mod_frk1_128_ = nullptr;
+                frk1_k_.mod_128 = nullptr;
             }
-            ze_module_handle_t dec_mod = mod_frk1_128_ ? mod_frk1_128_ : mod_frk1_;
-            k_frk1_nvfp4_w13_       = l0_.get_kernel(dec_mod,   "q4_frk1_nvfp4_w13_swiglu");
-            k_frk1_nvfp4_w2_red_sh_ = l0_.get_kernel(dec_mod,   "q4_frk1_nvfp4_w2_reduce_sh");
-            k_frk1_nvfp4_w2_        = l0_.get_kernel(dec_mod,   "q4_frk1_nvfp4_w2");
-            k_frk1_fp8_w13_         = l0_.get_kernel(dec_mod,   "q4_frk1_fp8_w13_swiglu");
-            k_frk1_fp8_w2_red_sh_   = l0_.get_kernel(dec_mod,   "q4_frk1_fp8_w2_reduce_sh");
-            k_frk1_fp8_w2_          = l0_.get_kernel(dec_mod,   "q4_frk1_fp8_w2");
-            k_frk1_mc_w13_          = l0_.get_kernel(dec_mod,   "q4_frk1_mc_w13_swiglu");
-            k_frk1_mc_w2_red_sh_    = l0_.get_kernel(dec_mod,   "q4_frk1_mc_w2_reduce_sh");
-            k_frk1_mc_w2_           = l0_.get_kernel(dec_mod,   "q4_frk1_mc_w2");
-            k_frk1_gather_x_        = l0_.get_kernel(dec_mod,   "q4_frk1_gather_x");
-            k_frk1_nvfp4_w13_xmx_   = l0_.get_kernel(mod_frk1_, "q4_frk1_nvfp4_w13_xmx");
-            k_frk1_nvfp4_w2_xmx_    = l0_.get_kernel(mod_frk1_, "q4_frk1_nvfp4_w2_xmx");
-            k_frk1_fp8_w13_xmx_     = l0_.get_kernel(mod_frk1_, "q4_frk1_fp8_w13_xmx");
-            k_frk1_fp8_w2_xmx_      = l0_.get_kernel(mod_frk1_, "q4_frk1_fp8_w2_xmx");
-            k_frk1_mc_w13_xmx_      = l0_.get_kernel(mod_frk1_, "q4_frk1_mc_w13_xmx");
-            k_frk1_mc_w2_xmx_       = l0_.get_kernel(mod_frk1_, "q4_frk1_mc_w2_xmx");
+            ze_module_handle_t dec_mod = frk1_k_.mod_128 ? frk1_k_.mod_128 : frk1_k_.mod;
+            frk1_k_.nvfp4_w13       = l0_.get_kernel(dec_mod,     "q4_frk1_nvfp4_w13_swiglu");
+            frk1_k_.nvfp4_w2_red_sh = l0_.get_kernel(dec_mod,     "q4_frk1_nvfp4_w2_reduce_sh");
+            frk1_k_.nvfp4_w2        = l0_.get_kernel(dec_mod,     "q4_frk1_nvfp4_w2");
+            frk1_k_.fp8_w13         = l0_.get_kernel(dec_mod,     "q4_frk1_fp8_w13_swiglu");
+            frk1_k_.fp8_w2_red_sh   = l0_.get_kernel(dec_mod,     "q4_frk1_fp8_w2_reduce_sh");
+            frk1_k_.fp8_w2          = l0_.get_kernel(dec_mod,     "q4_frk1_fp8_w2");
+            frk1_k_.mc_w13          = l0_.get_kernel(dec_mod,     "q4_frk1_mc_w13_swiglu");
+            frk1_k_.mc_w2_red_sh    = l0_.get_kernel(dec_mod,     "q4_frk1_mc_w2_reduce_sh");
+            frk1_k_.mc_w2           = l0_.get_kernel(dec_mod,     "q4_frk1_mc_w2");
+            frk1_k_.gather_x        = l0_.get_kernel(dec_mod,     "q4_frk1_gather_x");
+            frk1_k_.nvfp4_w13_xmx   = l0_.get_kernel(frk1_k_.mod, "q4_frk1_nvfp4_w13_xmx");
+            frk1_k_.nvfp4_w2_xmx    = l0_.get_kernel(frk1_k_.mod, "q4_frk1_nvfp4_w2_xmx");
+            frk1_k_.fp8_w13_xmx     = l0_.get_kernel(frk1_k_.mod, "q4_frk1_fp8_w13_xmx");
+            frk1_k_.fp8_w2_xmx      = l0_.get_kernel(frk1_k_.mod, "q4_frk1_fp8_w2_xmx");
+            frk1_k_.mc_w13_xmx      = l0_.get_kernel(frk1_k_.mod, "q4_frk1_mc_w13_xmx");
+            frk1_k_.mc_w2_xmx       = l0_.get_kernel(frk1_k_.mod, "q4_frk1_mc_w2_xmx");
         }
         if (ngram_path.empty()) {
             const uint64_t ng_base = tc.has("ngram_vocab_size_base")
@@ -7994,19 +7872,16 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     layers_.resize(cfg_.num_layers);
     const int H = cfg_.hidden_size;
     Exl3LoadWorkerPool frk1_pool(exl3_threads);
-    const bool frk1_dense_bf16 = env_flag_on("XE_FRK1_DENSE_BF16");
-    const char* frk1_dense_env = env_str("XE_FRK1_DENSE_MODE");
-    const bool frk1_dense_had128 = !(frk1_dense_env != nullptr && std::string(frk1_dense_env) == "g128");
     auto load_linear_auto = [&](const std::vector<std::string>& prefixes, int expected_K, int expected_N) -> Q4Linear {
-        if (is_frk1_model && !frk1_dense_bf16 && (expected_K & 127) == 0 && (expected_N & 15) == 0) {
+        if (is_frk1_model && (expected_K & 127) == 0 && (expected_N & 15) == 0 &&
+            host_signs_by_k_.find(expected_K) != host_signs_by_k_.end()) {
             int n_frk = 0;
             for (const auto& p : prefixes) {
                 n_frk += (st.has(p + ".weight.frk1_w_fp8") && st.has(p + ".weight.frk1_w_scales")) ? 1 : 0;
             }
             if (n_frk == (int)prefixes.size()) {
-                const bool use_had = frk1_dense_had128 && (host_signs_by_k_.find(expected_K) != host_signs_by_k_.end());
-                const int8_t* signs_k = use_had ? host_signs_by_k_.at(expected_K).data() : nullptr;
-                return load_frk1_fp8_linear_as_i8(l0_, st, prefixes, expected_K, expected_N, use_had, signs_k, &frk1_pool);
+                return load_frk1_fp8_linear_as_i8(l0_, st, prefixes, expected_K, expected_N,
+                                                  host_signs_by_k_.at(expected_K).data(), &frk1_pool);
             }
         }
         if (is_xefitq()) {
@@ -11541,45 +11416,45 @@ void Qwen4Engine::launch_frk1_moe(const Q4LayerWeights& lw, void* x, void* out, 
     // Bucketed 256-GRF XMX DPAS prefill path for M > 8 (10-15x faster TTFT than per-route GEMV!)
     const bool can_xmx_pre = !no_xmx_pre && M > 8 &&
                              (fm.I & 63) == 0 && (fm.H & 127) == 0 && (fm.E + 1) <= 513 &&
-                             k_frk1_gather_x_ != nullptr &&
-                             k_frk1_nvfp4_w13_xmx_ != nullptr && k_frk1_nvfp4_w2_xmx_ != nullptr &&
-                             k_frk1_fp8_w13_xmx_ != nullptr && k_frk1_fp8_w2_xmx_ != nullptr &&
-                             k_frk1_mc_w13_xmx_ != nullptr && k_frk1_mc_w2_xmx_ != nullptr &&
+                             frk1_k_.gather_x != nullptr &&
+                             frk1_k_.nvfp4_w13_xmx != nullptr && frk1_k_.nvfp4_w2_xmx != nullptr &&
+                             frk1_k_.fp8_w13_xmx != nullptr && frk1_k_.fp8_w2_xmx != nullptr &&
+                             frk1_k_.mc_w13_xmx != nullptr && frk1_k_.mc_w2_xmx != nullptr &&
                              (k_moe_red_sh_inv_w_ != nullptr || k_moe_red_sh_inv_ != nullptr);
     if (can_xmx_pre) {
         launch_moe_bucket((int)P, /*tile_sz=*/32, /*inv_perm=*/true, ids_p, fm.E);
         const int k_perm = (fm.gu_fmt == Q4Frk1MoeFmt::Nvfp4) ? 1 : 0;
-        l0_.launch(k_frk1_gather_x_, P, 1u, 1u, 128u, 1u, 1u,
+        l0_.launch(frk1_k_.gather_x, P, 1u, 1u, 128u, 1u, 1u,
                    x, d_moe_perm_, d_exp_out_, fm.H, top_k, k_perm);
         const uint32_t max_tiles = (uint32_t)((int)P / 32 + fm.E + 1);
         const int out_k_perm = (fm.dn_fmt == Q4Frk1MoeFmt::Nvfp4) ? 1 : 0;
         const uint32_t gx_w13 = (uint32_t)((fm.I + 63) / 64);
         if (fm.gu_fmt == Q4Frk1MoeFmt::Fp8Row) {
-            l0_.launch(k_frk1_fp8_w13_xmx_, gx_w13, max_tiles, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.fp8_w13_xmx, gx_w13, max_tiles, 1u, 64u, 1u, 1u,
                        d_exp_out_, d_moe_tiles_, d_moe_ntiles_, fm.gu_w, fm.gu_s,
                        d_exp_act_, (int)P, fm.E, fm.I, fm.H, out_k_perm);
         } else if (fm.gu_fmt == Q4Frk1MoeFmt::ModeC) {
-            l0_.launch(k_frk1_mc_w13_xmx_, gx_w13, max_tiles, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.mc_w13_xmx, gx_w13, max_tiles, 1u, 64u, 1u, 1u,
                        d_exp_out_, d_moe_tiles_, d_moe_ntiles_, fm.gu_w, fm.gu_s,
                        d_exp_act_, (int)P, fm.E, fm.I, fm.H, out_k_perm, fm.gu_n16, fm.gu_slab_stride);
         } else {
             const float gu_sc = fm.gu_sg * 4194304.0f;
-            l0_.launch(k_frk1_nvfp4_w13_xmx_, gx_w13, max_tiles, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.nvfp4_w13_xmx, gx_w13, max_tiles, 1u, 64u, 1u, 1u,
                        d_exp_out_, d_moe_tiles_, d_moe_ntiles_, fm.gu_w, fm.gu_s, gu_sc,
                        d_exp_act_, (int)P, fm.E, fm.I, fm.H, out_k_perm);
         }
         const uint32_t gx_w2 = (uint32_t)((fm.H + 127) / 128);
         if (fm.dn_fmt == Q4Frk1MoeFmt::Fp8Row) {
-            l0_.launch(k_frk1_fp8_w2_xmx_, gx_w2, max_tiles, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.fp8_w2_xmx, gx_w2, max_tiles, 1u, 64u, 1u, 1u,
                        d_exp_act_, d_moe_tiles_, d_moe_ntiles_, fm.dn_w, fm.dn_s,
                        d_exp_out_, (int)P, fm.E, fm.H, fm.I);
         } else if (fm.dn_fmt == Q4Frk1MoeFmt::ModeC) {
-            l0_.launch(k_frk1_mc_w2_xmx_, gx_w2, max_tiles, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.mc_w2_xmx, gx_w2, max_tiles, 1u, 64u, 1u, 1u,
                        d_exp_act_, d_moe_tiles_, d_moe_ntiles_, fm.dn_w, fm.dn_s,
                        d_exp_out_, (int)P, fm.E, fm.H, fm.I, fm.dn_n16, fm.dn_slab_stride);
         } else {
             const float dn_sc = fm.dn_sg * 4194304.0f;
-            l0_.launch(k_frk1_nvfp4_w2_xmx_, gx_w2, max_tiles, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.nvfp4_w2_xmx, gx_w2, max_tiles, 1u, 64u, 1u, 1u,
                        d_exp_act_, d_moe_tiles_, d_moe_ntiles_, fm.dn_w, fm.dn_s, dn_sc,
                        d_exp_out_, (int)P, fm.E, fm.H, fm.I);
         }
@@ -11593,20 +11468,20 @@ void Qwen4Engine::launch_frk1_moe(const Q4LayerWeights& lw, void* x, void* out, 
         return;
     }
 
-    // 128-GRF high-occupancy decode path (M <= 8): fused W2 + top-k weighted sum + shared expert residual!
+    // 128-GRF high-occupancy decode path (M <= 8): fused W2 + top-k weighted sum + shared expert residual
     const bool ts_track = (M == 1 && l0_.ts_mbu_active());
     const size_t gu_begin = l0_.ts_cursor_;
     const uint32_t gx_w13 = (uint32_t)((fm.I + w13_rows - 1) / w13_rows);
     const uint32_t lx_w13 = (uint32_t)(w13_rows * 16);
     if (fm.gu_fmt == Q4Frk1MoeFmt::Fp8Row) {
-        l0_.launch(k_frk1_fp8_w13_, gx_w13, P, 1u, lx_w13, 1u, 1u,
+        l0_.launch(frk1_k_.fp8_w13, gx_w13, P, 1u, lx_w13, 1u, 1u,
                    x, ids_p, fm.gu_w, fm.gu_s, d_exp_act_, fm.I, fm.H, top_k);
     } else if (fm.gu_fmt == Q4Frk1MoeFmt::ModeC) {
-        l0_.launch(k_frk1_mc_w13_, gx_w13, P, 1u, lx_w13, 1u, 1u,
+        l0_.launch(frk1_k_.mc_w13, gx_w13, P, 1u, lx_w13, 1u, 1u,
                    x, ids_p, fm.gu_w, fm.gu_s, d_exp_act_, fm.I, fm.H, top_k, fm.gu_n16, fm.gu_slab_stride);
     } else {
         const float gu_sc = fm.gu_sg * 4194304.0f;
-        l0_.launch(k_frk1_nvfp4_w13_, gx_w13, P, 1u, lx_w13, 1u, 1u,
+        l0_.launch(frk1_k_.nvfp4_w13, gx_w13, P, 1u, lx_w13, 1u, 1u,
                    x, ids_p, fm.gu_w, fm.gu_s, gu_sc, d_exp_act_, fm.I, fm.H, top_k);
     }
     const size_t dn_begin = l0_.ts_cursor_;
@@ -11615,29 +11490,29 @@ void Qwen4Engine::launch_frk1_moe(const Q4LayerWeights& lw, void* x, void* out, 
     const uint32_t lx_w2 = (uint32_t)(w2_rows * 16);
     if (use_fused_w2) {
         if (fm.dn_fmt == Q4Frk1MoeFmt::Fp8Row) {
-            l0_.launch(k_frk1_fp8_w2_red_sh_, gx_w2, (uint32_t)M, 1u, lx_w2, 1u, 1u,
+            l0_.launch(frk1_k_.fp8_w2_red_sh, gx_w2, (uint32_t)M, 1u, lx_w2, 1u, 1u,
                        d_exp_act_, ids_p, d_topk_w_, fm.dn_w, fm.dn_s,
                        d_sh_out_, d_sh_gate_, out, fm.H, fm.I, top_k);
         } else if (fm.dn_fmt == Q4Frk1MoeFmt::ModeC) {
-            l0_.launch(k_frk1_mc_w2_red_sh_, gx_w2, (uint32_t)M, 1u, lx_w2, 1u, 1u,
+            l0_.launch(frk1_k_.mc_w2_red_sh, gx_w2, (uint32_t)M, 1u, lx_w2, 1u, 1u,
                        d_exp_act_, ids_p, d_topk_w_, fm.dn_w, fm.dn_s,
                        d_sh_out_, d_sh_gate_, out, fm.H, fm.I, top_k, fm.dn_n16, fm.dn_slab_stride);
         } else {
             const float dn_sc = fm.dn_sg * 4194304.0f;
-            l0_.launch(k_frk1_nvfp4_w2_red_sh_, gx_w2, (uint32_t)M, 1u, lx_w2, 1u, 1u,
+            l0_.launch(frk1_k_.nvfp4_w2_red_sh, gx_w2, (uint32_t)M, 1u, lx_w2, 1u, 1u,
                        d_exp_act_, ids_p, d_topk_w_, fm.dn_w, fm.dn_s, dn_sc,
                        d_sh_out_, d_sh_gate_, out, fm.H, fm.I, top_k);
         }
     } else {
         if (fm.dn_fmt == Q4Frk1MoeFmt::Fp8Row) {
-            l0_.launch(k_frk1_fp8_w2_, gx_w2, P, 1u, lx_w2, 1u, 1u,
+            l0_.launch(frk1_k_.fp8_w2, gx_w2, P, 1u, lx_w2, 1u, 1u,
                        d_exp_act_, ids_p, fm.dn_w, fm.dn_s, d_exp_out_, fm.H, fm.I);
         } else if (fm.dn_fmt == Q4Frk1MoeFmt::ModeC) {
-            l0_.launch(k_frk1_mc_w2_, gx_w2, P, 1u, lx_w2, 1u, 1u,
+            l0_.launch(frk1_k_.mc_w2, gx_w2, P, 1u, lx_w2, 1u, 1u,
                        d_exp_act_, ids_p, fm.dn_w, fm.dn_s, d_exp_out_, fm.H, fm.I, fm.dn_n16, fm.dn_slab_stride);
         } else {
             const float dn_sc = fm.dn_sg * 4194304.0f;
-            l0_.launch(k_frk1_nvfp4_w2_, gx_w2, P, 1u, lx_w2, 1u, 1u,
+            l0_.launch(frk1_k_.nvfp4_w2, gx_w2, P, 1u, lx_w2, 1u, 1u,
                        d_exp_act_, ids_p, fm.dn_w, fm.dn_s, dn_sc, d_exp_out_, fm.H, fm.I);
         }
         l0_.launch(k_moe_red_sh_, (uint32_t)(((fm.H + 7) / 8 + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
@@ -18450,7 +18325,7 @@ void Qwen4Engine::moe_cache_prefill_frk1(const Q4LayerWeights& lw, void* x, void
         if (rows == 0) return;
         void* perm_w = static_cast<char*>(d_moe_perm_) + (size_t)wv.rows0 * sizeof(int);
         void* xg_w   = static_cast<char*>(d_exp_out_)  + (size_t)wv.rows0 * (size_t)fm.H * sizeof(uint16_t);
-        l0_.launch(k_frk1_gather_x_, (uint32_t)rows, 1u, 1u, 128u, 1u, 1u,
+        l0_.launch(frk1_k_.gather_x, (uint32_t)rows, 1u, 1u, 128u, 1u, 1u,
                    x, perm_w, xg_w, fm.H, top_k, k_perm);
     };
     auto expert_gemms = [&](int j) {
@@ -18461,30 +18336,30 @@ void Qwen4Engine::moe_cache_prefill_frk1(const Q4LayerWeights& lw, void* x, void
         void* tiles_w = static_cast<char*>(d_moe_tiles_)  + (size_t)wv.tiles0 * 3 * sizeof(int);
         void* nt_w    = static_cast<char*>(d_moe_ntiles_) + (size_t)j * sizeof(int);
         if (fm.gu_fmt == Q4Frk1MoeFmt::Fp8Row) {
-            l0_.launch(k_frk1_fp8_w13_xmx_, gx_w13, (uint32_t)nt, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.fp8_w13_xmx, gx_w13, (uint32_t)nt, 1u, 64u, 1u, 1u,
                        d_exp_out_, tiles_w, nt_w, fm.gu_w, fm.gu_s,
                        d_exp_act_, P, E_slots, fm.I, fm.H, out_k_perm);
         } else if (fm.gu_fmt == Q4Frk1MoeFmt::ModeC) {
-            l0_.launch(k_frk1_mc_w13_xmx_, gx_w13, (uint32_t)nt, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.mc_w13_xmx, gx_w13, (uint32_t)nt, 1u, 64u, 1u, 1u,
                        d_exp_out_, tiles_w, nt_w, fm.gu_w, fm.gu_s,
                        d_exp_act_, P, E_slots, fm.I, fm.H, out_k_perm, fm.gu_n16, fm.gu_slab_stride);
         } else {
             const float gu_sc = fm.gu_sg * 4194304.0f;
-            l0_.launch(k_frk1_nvfp4_w13_xmx_, gx_w13, (uint32_t)nt, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.nvfp4_w13_xmx, gx_w13, (uint32_t)nt, 1u, 64u, 1u, 1u,
                        d_exp_out_, tiles_w, nt_w, fm.gu_w, fm.gu_s, gu_sc,
                        d_exp_act_, P, E_slots, fm.I, fm.H, out_k_perm);
         }
         if (fm.dn_fmt == Q4Frk1MoeFmt::Fp8Row) {
-            l0_.launch(k_frk1_fp8_w2_xmx_, gx_w2, (uint32_t)nt, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.fp8_w2_xmx, gx_w2, (uint32_t)nt, 1u, 64u, 1u, 1u,
                        d_exp_act_, tiles_w, nt_w, fm.dn_w, fm.dn_s,
                        d_exp_out_, P, E_slots, fm.H, fm.I);
         } else if (fm.dn_fmt == Q4Frk1MoeFmt::ModeC) {
-            l0_.launch(k_frk1_mc_w2_xmx_, gx_w2, (uint32_t)nt, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.mc_w2_xmx, gx_w2, (uint32_t)nt, 1u, 64u, 1u, 1u,
                        d_exp_act_, tiles_w, nt_w, fm.dn_w, fm.dn_s,
                        d_exp_out_, P, E_slots, fm.H, fm.I, fm.dn_n16, fm.dn_slab_stride);
         } else {
             const float dn_sc = fm.dn_sg * 4194304.0f;
-            l0_.launch(k_frk1_nvfp4_w2_xmx_, gx_w2, (uint32_t)nt, 1u, 64u, 1u, 1u,
+            l0_.launch(frk1_k_.nvfp4_w2_xmx, gx_w2, (uint32_t)nt, 1u, 64u, 1u, 1u,
                        d_exp_act_, tiles_w, nt_w, fm.dn_w, fm.dn_s, dn_sc,
                        d_exp_out_, P, E_slots, fm.H, fm.I);
         }
@@ -22217,11 +22092,6 @@ bool Qwen4Engine::init_sam_tree_session(const int* prompt, int n_prompt) {
 
 bool Qwen4Engine::sam_tree_active() const noexcept {
     return sam_tree_ != nullptr && Qwen4SamTreeSession::env_enabled();
-}
-
-void Qwen4Engine::sync_sam_cost_model(const Qwen4VerifyCost& vc) {
-    if (!sam_tree_) return;
-    sam_tree_->cost_model() = qwen4_make_spec_cost_model(vc, cfg_.num_experts, cfg_.top_k);
 }
 
 void Qwen4Engine::observe_sam_tree_committed(int cur_tok, const int* accepted, int n_acc) noexcept {

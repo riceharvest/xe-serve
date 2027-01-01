@@ -26,6 +26,7 @@
 #include "structured_speculative.hpp"
 #include "thinking_budget.hpp"
 #include "proto_common.hpp"
+#include "api_key.hpp"
 #include "secret_args.hpp"
 #include "update_check.hpp"
 #include "updater.hpp"
@@ -4159,7 +4160,7 @@ struct Qwen4FrameIngestRuntime {
             [this, enc](const xe2::FrameIngestJobSpec& spec, xe2::SpatialIngestResult& out, std::string& err) -> bool {
                 if (spec.is_raw) {
                     return spatial_cache.ingest_raw_frame(
-                        *enc, spec.session_id, spec.payload.data(), spec.width, spec.height,
+                        *enc, spec.session_id, spec.payload.data(), spec.payload.size(), spec.width, spec.height,
                         spec.stride_bytes, spec.fmt, spec.force_full, spec.sparse_delta, out, err);
                 }
                 auto emb = std::make_shared<std::vector<uint16_t>>();
@@ -4470,35 +4471,41 @@ public:
 
         bool enqueue_token(int tid) {
             if (cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) return false;
-            std::lock_guard<std::mutex> lk(q_mu);
-            if (cancelled.load(std::memory_order_relaxed)) return false;
-            if (!guard_stop.empty()) return false;
-            // RFC #167 loop guards. Both only cut degenerate streams and free the slot:
-            // - a n-gram block (2..8 tokens) repeated 8 times in a row -> "repetition"
-            // - the wall-clock budget from admission to the last token -> "timeout"
-            const auto gs = session_guard.observe_token(tid);
-            if (gs != xe2::core::XeGuardStop::None) {
-                guard_stop = xe2::core::xe_guard_stop_reason(gs);
-                return false;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                if (cancelled.load(std::memory_order_relaxed)) return false;
+                if (!guard_stop.empty()) return false;
+                // RFC #167 loop guards. Both only cut degenerate streams and free the slot:
+                // - a n-gram block (2..8 tokens) repeated 8 times in a row -> "repetition"
+                // - the wall-clock budget from admission to the last token -> "timeout"
+                const auto gs = session_guard.observe_token(tid);
+                if (gs != xe2::core::XeGuardStop::None) {
+                    guard_stop = xe2::core::xe_guard_stop_reason(gs);
+                    return false;
+                }
+                auto& item = tok_queue.emplace_back();
+                streamed_token = true;
+                item.id = tid;
+                if (const auto* report = sampler.logprobs(req.sampling)) item.logprobs = *report;
             }
-            auto& item = tok_queue.emplace_back();
-            streamed_token = true;
-            item.id = tid;
-            if (const auto* report = sampler.logprobs(req.sampling)) item.logprobs = *report;
             q_cv.notify_one();
             return true;
         }
         void finish_with_stats(const GenerateStats& st) {
-            std::lock_guard<std::mutex> lk(q_mu);
-            final_stats = st;
-            has_stats = true;
-            stream_closed = true;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                final_stats = st;
+                has_stats = true;
+                stream_closed = true;
+            }
             q_cv.notify_one();
         }
         void finish_with_error(std::exception_ptr ep) {
-            std::lock_guard<std::mutex> lk(q_mu);
-            err = ep;
-            stream_closed = true;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                err = ep;
+                stream_closed = true;
+            }
             q_cv.notify_one();
         }
 
@@ -5958,6 +5965,7 @@ private:
                                                   engine_.max_seq_, j->cur_pos, 0);
         };
 
+        std::vector<int> mtp_tok_buf(std::max(prefill_chunk_, 16));
         while (true) {
             queue_stats_->set_free_slots(free_slots.size());
             std::vector<std::string> deferred_log; // --log-requests lines produced while mu_ is held
@@ -6334,7 +6342,6 @@ private:
             if (active.size() > 1) restore_mtp_after_batch = true;
             bool has_decoding = false, has_prefilling = false;
             for (auto& j : active) (j->prefilling ? has_prefilling : has_decoding) = true;
-            std::vector<int> mtp_tok_buf(std::max(prefill_chunk_, 16));
             const bool run_prefill = interleave_.prefill_now(has_prefilling, has_decoding);
             if (run_prefill) interleave_.on_prefill(has_decoding);
 
@@ -11491,8 +11498,8 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         //   XE_DSV41_SUFFIX_HYBRID (default 1): suffix index over the prompt and the committed stream.
         //   XE_DSV41_SOLOSPEC_EXT (default 1): echo memory learned from every verify row + the Jacobi carry, used for a
         //   long exact match, tail extension after a fully confident DSpark proposal and recycling after an early stop.
-        const bool use_suffix_hybrid = xe2::ds_env_switch("XE_DSV41_SUFFIX_HYBRID", std::getenv("XE_DSV41_SUFFIX_HYBRID"), true);
-        const bool use_solo_ext = xe2::ds_env_switch("XE_DSV41_SOLOSPEC_EXT", std::getenv("XE_DSV41_SOLOSPEC_EXT"), true);
+        const bool use_suffix_hybrid = xe2::env_01("XE_DSV41_SUFFIX_HYBRID", true);
+        const bool use_solo_ext = xe2::env_01("XE_DSV41_SOLOSPEC_EXT", true);
         xe2::SuffixDrafter suffix_drafter(3, 6);
         std::unique_ptr<xe2::DsEchoMemory> echo;
         if (use_suffix_hybrid) {
@@ -12000,7 +12007,7 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
     xe2::mask_secret_argv(argc, original_argv);
     if (lcfg.models_dir.empty()) {
         const char* home = std::getenv("HOME");
-        lcfg.models_dir = (home && *home) ? (std::string(home) + "/models") : "/tmp/xe-serve-models";
+        lcfg.models_dir = (home && *home) ? (std::string(home) + "/models") : xe2::xe_runtime_dir() + "/xe-serve-models";
     } else if (lcfg.models_dir.rfind("~/", 0) == 0) {
         const char* home = std::getenv("HOME");
         if (home && *home) lcfg.models_dir = std::string(home) + lcfg.models_dir.substr(1);
@@ -13140,26 +13147,11 @@ static int run_main(int argc, char** original_argv) {
                          "[host] warning: only %.2f GiB memory available; the pinned-memory budget keeps a %.0f MiB (%.2f GiB) floor "
                          "(override with XE_HOST_PIN_HEADROOM_MB=<MiB>)\n",
                          mem_now / 1073741824.0, pin_hr / 1048576.0, pin_hr / 1073741824.0);
-        const char* api_key_env = std::getenv("XE_API_KEY");
-        const char* legacy_env = std::getenv("XE_SERVE_API_KEY");
-        const char* env_src = nullptr;
-        const char* env_val = nullptr;
-        if (api_key_env != nullptr) { env_src = "XE_API_KEY"; env_val = api_key_env; }
-        else if (legacy_env != nullptr) { env_src = "XE_SERVE_API_KEY"; env_val = legacy_env; }
-        const bool api_key_set = api_key_flag || env_val != nullptr;
-        if (!api_key_flag && env_val != nullptr) api_key = env_val;
-        if (api_key_set) {
-            const char* src = api_key_flag ? "--api-key" : env_src;
-            if (api_key.empty()) {
-                std::fprintf(stderr, "Error: %s is set but empty (refusing to serve without authentication; unset it to disable)\n", src);
-                return 1;
-            }
-            for (unsigned char c : api_key) {
-                if (c <= 0x20 || c == 0x7f) {
-                    std::fprintf(stderr, "Error: %s must not contain whitespace or control characters\n", src);
-                    return 1;
-                }
-            }
+        try {
+            xe2::resolve_api_key(api_key, api_key_flag, xe2::ApiKeyRole::Inference);
+        } catch (const std::runtime_error& e) {
+            std::fprintf(stderr, "Error: %s\n", e.what());
+            return 1;
         }
     }
     if (max_seq <= 0) throw std::runtime_error("--max-seq must be > 0");
@@ -13170,10 +13162,14 @@ static int run_main(int argc, char** original_argv) {
     if (bench_depth < 0) throw std::runtime_error("--bench-depth must be >= 0");
     if (prefill_chunk < 0 || prefill_chunk > xe2::kDsPrefillMaxChunk)
         throw std::runtime_error("--prefill-chunk must be in 0.." + std::to_string(xe2::kDsPrefillMaxChunk) + " (0 = auto)");
-    const xe2::NvmePrefixCliOptions nvme_prefix_cli = xe2::resolve_nvme_prefix_cli(
+    xe2::NvmePrefixCliOptions nvme_prefix_cli = xe2::resolve_nvme_prefix_cli(
         prefix_cache_enabled,
         prefix_cache_nvme_dir_set, prefix_cache_nvme_dir_arg,
         prefix_cache_nvme_gb_set, prefix_cache_nvme_gb_arg);
+    if (nvme_prefix_cli.enabled &&
+        xe2::xe_warn_disable_ram_cache(nvme_prefix_cli.dir, "--prefix-cache-nvme-dir")) {
+        nvme_prefix_cli.enabled = false;
+    }
     if (nvme_prefix_cli.enabled) {
         xe2::verify_nvme_prefix_dir_writable(nvme_prefix_cli.dir);
     }
@@ -13941,7 +13937,11 @@ static int run_main(int argc, char** original_argv) {
         return 1;
     }
     if (model_type != "qwen3_5" && model_type != "qwen3_5_text" && !nemochonk_type && !dflash2_dir.empty()) {
-        std::fprintf(stderr, "Error: --dflash2 is supported on Qwen3.5/Qwen3.8 hybrid models and NemoChonk Nano EXL3 (got model_type=%s)\n", model_type.c_str());
+        if (muse_glimmer_type) {
+            std::fprintf(stderr, "Error: Muse Glimmer enables its DFlash-2 assistant with --dflash [assistant-dir], not --dflash2\n");
+        } else {
+            std::fprintf(stderr, "Error: --dflash2 is supported on Qwen3.5/Qwen3.8 hybrid models and NemoChonk Nano EXL3 (got model_type=%s)\n", model_type.c_str());
+        }
         return 1;
     }
     if (want_loop) {
@@ -15531,14 +15531,17 @@ static int run_main(int argc, char** original_argv) {
                 };
             }
             xe2::XeRamNgramPool ngram_pool(eff_dflash_k > 0 ? ((size_t)ngram_ram_mb << 20) : 0ULL);
-            const char* ngram_persist_env = xe2::env_str("XE_RAM_NGRAM_PERSIST");
-            const std::string ngram_persist_path = ngram_persist_env ? ngram_persist_env : "";
+            std::string ngram_persist_path = xe2::env_string("XE_RAM_NGRAM_PERSIST");
             uint64_t ngram_fp = 1469598103934665603ULL ^ (uint64_t)pipe.config().vocab_size;
             for (unsigned char c : model_dir) { ngram_fp ^= c; ngram_fp *= 1099511628211ULL; }
             if (ngram_pool.enabled()) {
                 bool loaded_persist = false;
                 if (!ngram_persist_path.empty()) {
-                    loaded_persist = ngram_pool.load_file(ngram_persist_path, ngram_fp);
+                    if (xe2::xe_warn_disable_ram_cache(ngram_persist_path, "XE_RAM_NGRAM_PERSIST")) {
+                        ngram_persist_path.clear();
+                    } else {
+                        loaded_persist = ngram_pool.load_file(ngram_persist_path, ngram_fp);
+                    }
                 }
                 size_t tot_files = 0, tot_toks = 0;
                 for (const auto& sdir : ngram_seed_dirs) {

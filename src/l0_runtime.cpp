@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "xe_host_cache.hpp"
 #include "platform_compat.hpp"
 #include "l0_module_path.hpp"
 #include "env_num.hpp"
@@ -31,25 +32,13 @@ static void ensure_neo_shader_cache_env() {
             ::setenv("NEO_CACHE_PERSISTENT", "1", 0);
         }
         if (std::getenv("NEO_CACHE_DIR") == nullptr) {
-            const char* xdg = std::getenv("XDG_CACHE_HOME");
-            const char* home = std::getenv("HOME");
-#if defined(_WIN32)
-            if (!home || !home[0]) home = std::getenv("USERPROFILE");
-#endif
-            std::filesystem::path dir;
-            if (xdg != nullptr && xdg[0] != '\0' && std::filesystem::path(xdg).is_absolute()) {
-                dir = std::filesystem::path(xdg) / "neo_compiler_cache";
-            } else if (home != nullptr && home[0] != '\0' && std::filesystem::path(home).is_absolute()) {
-                dir = std::filesystem::path(home) / ".cache" / "neo_compiler_cache";
-            }
-            if (!dir.empty()) {
-                std::error_code ec;
-                std::filesystem::create_directories(dir, ec);
-                if (!ec) {
-                    ::setenv("NEO_CACHE_DIR", dir.string().c_str(), 0);
+            const std::string root = xe_user_cache_root();
+            if (!root.empty()) {
+                const std::string dir = root + "/neo_compiler_cache";
+                if (xe_ensure_disk_dir(dir)) {
+                    ::setenv("NEO_CACHE_DIR", dir.c_str(), 0);
                 } else if (std::getenv("XE_SERVE_L0_DEBUG") != nullptr) {
-                    std::fprintf(stderr, "[L0] debug: cannot create NEO shader cache dir %s: %s\n",
-                                 dir.string().c_str(), ec.message().c_str());
+                    std::fprintf(stderr, "[L0] debug: cannot create NEO shader cache dir %s\n", dir.c_str());
                 }
             }
         }
@@ -613,8 +602,6 @@ L0Runtime::~L0Runtime() {
         if (record(zeMemFree(context_, hp.first)) == ZE_RESULT_SUCCESS) HostPinBudget::process().release(hp.second);
     }
     host_allocs_.clear();
-    xefitq_h128_dots_ = nullptr;
-    xefitq_h128_dots_bytes_ = 0;
     for (const auto& dp : device_allocs_) record(zeMemFree(context_, dp.first));
     device_allocs_.clear();
     if (owns_context_ && context_) record(zeContextDestroy(context_));
@@ -910,20 +897,6 @@ ze_kernel_handle_t L0Runtime::clone_kernel(ze_module_handle_t mod, const std::st
 
 void* L0Runtime::alloc_device(size_t bytes, size_t align) {
     return alloc_device_impl(bytes, align, uncompressed_policy_ == UncompressedPolicy::All);
-}
-
-void* L0Runtime::ensure_xefitq_h128_dots(int n_rows) {
-    if (n_rows <= 0) return xefitq_h128_dots_;
-    const size_t need = static_cast<size_t>(n_rows) * sizeof(float);
-    if (xefitq_h128_dots_ != nullptr && xefitq_h128_dots_bytes_ >= need) return xefitq_h128_dots_;
-    if (xefitq_h128_dots_ != nullptr) {
-        throw std::runtime_error("KroQ H_128 decode scratch is too small for n_rows=" + std::to_string(n_rows));
-    }
-    // 1 Mi floats covers every dense KroQ linear (and 128K-vocab heads) without relocating.
-    const size_t cap = std::max(need, static_cast<size_t>(1u << 20) * sizeof(float));
-    xefitq_h128_dots_ = alloc_device(cap, 64);
-    xefitq_h128_dots_bytes_ = cap;
-    return xefitq_h128_dots_;
 }
 
 void* L0Runtime::alloc_device_peer(size_t bytes, size_t align) {
@@ -1262,18 +1235,6 @@ void L0Runtime::init_imm_append_ext() {
     recorded_on_imm_ = core::imm_append_route_enabled(imm_append_caps_, env_flag_on("XE_L0_IMM_APPEND"));
 }
 
-uint64_t L0Runtime::append_recorded_to_imm(const ze_command_list_handle_t* cls, uint32_t count) {
-    if (!cls || count == 0u) return submit_seq_;
-    if (recorded_on_imm_ || !imm_append_available()) return submit_recorded_batch(cls, count);
-    const HostScope prof(HostPhase::Submit);
-    // Replay-queue work is not ordered with the immediate list: retire it before joining the stream.
-    if (submit_seq_ > synced_seq_) sync_queue();
-    ze_check(imm_append_fn_(cmdlist_, count, const_cast<ze_command_list_handle_t*>(cls), nullptr, 0, nullptr),
-             "zeCommandListImmediateAppendCommandListsExp");
-    // A one-off append is part of the immediate stream: the next sync() retires it, no queue sequence used.
-    return submit_seq_;
-}
-
 void L0Runtime::sync_imm_routed() {
     const HostScope prof(HostPhase::Sync);
     ++rt_syncs_;
@@ -1432,12 +1393,6 @@ void L0Runtime::copy_bcs_routed(BcsLane lane, bool is_h2d, void* dst, const void
         if (host_profile_enabled_) [[unlikely]] HostProfile::note_d2h(bytes);
     }
     ze_check(zeCommandListAppendMemoryCopy(cl, dst, src, bytes, signal, wait_count, waits), "copy_bcs_routed");
-}
-
-void L0Runtime::bcs_wait_lane(BcsLane lane, ze_event_handle_t ev) {
-    ze_command_list_handle_t cl = resolve_bcs_list(lane, true);
-    if (cl == active_cl_) drain_before_imm_append();
-    ze_check(zeCommandListAppendWaitOnEvents(cl, 1, &ev), "bcs_wait_lane");
 }
 
 void L0Runtime::bcs_barrier_signal(BcsLane lane, ze_event_handle_t ev) {

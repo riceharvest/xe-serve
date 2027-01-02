@@ -132,13 +132,19 @@ inline void decode_int4_uint4b8_row_to_bf16(const uint8_t* w_packed_row, const u
     }
 }
 
+inline void decode_mode_c_to_bf16(const uint8_t* slab, const uint16_t* row_scales_fp16,
+                                  size_t rows, size_t cols, int n16, size_t slab_stride,
+                                  uint16_t* dst);
+
 inline void decode_zipf_mckp_vocab_to_bf16(
-    size_t /*vocab*/, size_t hidden,
+    size_t vocab, size_t hidden,
     const int32_t* perm,
     size_t o0, size_t o1, size_t o2,
     const uint8_t* tier0_w, const float* tier0_sc, bool tier0_is_fp8,
     const uint8_t* tier1_packed, const uint8_t* tier1_scales, float s_global, bool tier1_is_nvfp4, size_t tier1_gs,
-    uint16_t* dst_bf16
+    uint16_t* dst_bf16,
+    const uint8_t* tier2_slab = nullptr, const uint16_t* tier2_scales = nullptr,
+    int tier2_n16 = 48, size_t tier2_stride = 0
 ) {
     const auto& fl = fp8_e4m3fn_lut();
     const size_t nthr = std::max<size_t>(1, std::min<size_t>(16, std::thread::hardware_concurrency()));
@@ -191,6 +197,139 @@ inline void decode_zipf_mckp_vocab_to_bf16(
             }
         }
     });
+    // Tier 2 (optional Mode-C tail): rows [o2..vocab)
+    if (o2 < vocab && tier2_slab != nullptr && tier2_scales != nullptr) {
+        const size_t n2 = vocab - o2;
+        const size_t stride2 = (tier2_stride > 0) ? tier2_stride : ((n2 * hidden + 4095) & ~size_t(4095));
+        std::vector<uint16_t> t2_buf(n2 * hidden);
+        decode_mode_c_to_bf16(tier2_slab, tier2_scales, n2, hidden, tier2_n16, stride2, t2_buf.data());
+        run_range(o2, vocab, [&](size_t a, size_t b) {
+            for (size_t i = a; i < b; ++i) {
+                const size_t local = i - o2;
+                const size_t vrow = (size_t)perm[i];
+                std::memcpy(dst_bf16 + vrow * hidden, t2_buf.data() + local * hidden, hidden * sizeof(uint16_t));
+            }
+        });
+    }
+}
+
+// Mode-C v2 (n16 in {128, 130, 132, 148, 150}): Block-local H_32 + Inline UE4M3 + Lloyd-Max.
+static inline bool is_mode_c_v2(int n16) noexcept {
+    return n16 == 128 || n16 == 130 || n16 == 132 || n16 == 148 || n16 == 150;
+}
+
+static inline void mode_c_v2_params(int n16, int& bits_code, int& gs, int& bbytes) {
+    switch (n16) {
+        case 128: bits_code = 158; gs = 64; bbytes = 14; return;
+        case 130: bits_code = 2;   gs = 64; bbytes = 17; return;
+        case 132: bits_code = 2;   gs = 32; bbytes = 9;  return;
+        case 148: bits_code = 3;   gs = 64; bbytes = 25; return;
+        case 150: bits_code = 3;   gs = 32; bbytes = 13; return;
+        default: throw std::runtime_error("Unsupported Mode-C v2 n16=" + std::to_string(n16));
+    }
+}
+
+static inline size_t mode_c_row_bytes(size_t cols, int n16) {
+    if (is_mode_c_v2(n16)) {
+        int bc = 0, gs = 0, bb = 0;
+        mode_c_v2_params(n16, bc, gs, bb);
+        return (cols / (size_t)gs) * (size_t)bb;
+    }
+    return ((cols >> 3) * (size_t)(n16 >> 1)) >> 3;
+}
+
+static inline float mode_c_v2_h32_sign(uint32_t k) noexcept {
+    uint32_t x = (k ^ 0x9E3779B9u) * 0x85EBCA6Bu;
+    x = (x ^ (x >> 13)) * 0xC2B2AE35u;
+    x = x ^ (x >> 16);
+    return (x & 1u) ? -1.0f : 1.0f;
+}
+
+static inline float mode_c_v2_ue4m3_to_f32(uint8_t code) noexcept {
+    const uint16_t hbits = (uint16_t)(((uint32_t)(code & 0x7Fu) << 7) | ((uint32_t)(code & 0x80u) << 8));
+    return fp16_to_f32(hbits) * 256.0f;
+}
+
+static inline void decode_mode_c_v2_blk32_f32(const uint8_t* row_ptr, size_t blk32, int n16,
+                                              float row_scale_div448, float out[32]) noexcept {
+    static constexpr float kLv2[4] = {-1.5104f, -0.4528f, 0.4528f, 1.5104f};
+    static constexpr float kLv3[8] = {-2.1520f, -1.3440f, -0.7560f, -0.2451f, 0.2451f, 0.7560f, 1.3440f, 2.1520f};
+    int bc = 0, gs = 64, bb = 17;
+    if      (n16 == 128) { bc = 158; gs = 64; bb = 14; }
+    else if (n16 == 130) { bc = 2;   gs = 64; bb = 17; }
+    else if (n16 == 132) { bc = 2;   gs = 32; bb = 9;  }
+    else if (n16 == 148) { bc = 3;   gs = 64; bb = 25; }
+    else                 { bc = 3;   gs = 32; bb = 13; }
+
+    const size_t g = (gs == 32) ? blk32 : (blk32 >> 1);
+    const size_t half_idx = (gs == 32) ? 0u : (blk32 & 1u);
+    const uint8_t* bp = row_ptr + g * (size_t)bb;
+    const float sc = mode_c_v2_ue4m3_to_f32(bp[0]) * row_scale_div448 * 0.1767766952966369f;
+    const uint8_t* pay = bp + 1;
+
+    if (bc == 2) {
+        const uint8_t* p = pay + half_idx * 8u;
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t b = p[i];
+            out[4 * i + 0] = kLv2[(b     ) & 3u];
+            out[4 * i + 1] = kLv2[(b >> 2) & 3u];
+            out[4 * i + 2] = kLv2[(b >> 4) & 3u];
+            out[4 * i + 3] = kLv2[(b >> 6) & 3u];
+        }
+    } else if (bc == 3) {
+        const uint8_t* p = pay + half_idx * 12u;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t w = (uint32_t)p[3 * i] | ((uint32_t)p[3 * i + 1] << 8) | ((uint32_t)p[3 * i + 2] << 16);
+            for (int j = 0; j < 8; ++j) out[8 * i + j] = kLv3[(w >> (3 * j)) & 7u];
+        }
+    } else {
+        // 1.58-bit ternary G=64: 12 bytes x 5 trits + 1 byte x 4 trits
+        auto unpack_trit = [](uint32_t& v) noexcept -> float {
+            const uint32_t q = (v * 171u) >> 9;
+            const uint32_t t = v - q * 3u;
+            v = q;
+            return ((float)t - 1.0f) * 1.2240f;
+        };
+        if (half_idx == 0u) {
+            for (int bi = 0; bi < 6; ++bi) {
+                uint32_t v = pay[bi];
+                for (int j = 0; j < 5; ++j) out[5 * bi + j] = unpack_trit(v);
+            }
+            uint32_t v6 = pay[6];
+            out[30] = unpack_trit(v6);
+            out[31] = unpack_trit(v6);
+        } else {
+            uint32_t v6 = pay[6];
+            (void)unpack_trit(v6);
+            (void)unpack_trit(v6);
+            out[0] = unpack_trit(v6);
+            out[1] = unpack_trit(v6);
+            out[2] = unpack_trit(v6);
+            for (int bi = 7; bi < 12; ++bi) {
+                uint32_t v = pay[bi];
+                const int base = 3 + (bi - 7) * 5;
+                for (int j = 0; j < 5; ++j) out[base + j] = unpack_trit(v);
+            }
+            uint32_t vt = pay[12];
+            for (int j = 0; j < 4; ++j) out[28 + j] = unpack_trit(vt);
+        }
+    }
+
+    // In-place 5-stage H_32 Walsh-Hadamard butterfly
+    for (int h = 1; h < 32; h <<= 1) {
+        for (int i = 0; i < 32; i += (h << 1)) {
+            for (int j = 0; j < h; ++j) {
+                const float a = out[i + j];
+                const float b = out[i + j + h];
+                out[i + j]     = a + b;
+                out[i + j + h] = a - b;
+            }
+        }
+    }
+    const uint32_t k0 = (uint32_t)(blk32 * 32u);
+    for (int j = 0; j < 32; ++j) {
+        out[j] *= sc * mode_c_v2_h32_sign(k0 + (uint32_t)j);
+    }
 }
 
 // Mode-C 0x3600 (2.50..3.50 bpw, n16 in {40..56} step 2) zero-SLM Horner cubic decoder.
@@ -251,6 +390,22 @@ inline void decode_mode_c_slice_to_f32(const uint8_t* slab_base, size_t total_sl
     if ((max_expert + 1u) * slab_stride > total_slab_bytes) {
         throw std::runtime_error("decode_mode_c_slice_to_f32: slab payload buffer smaller than expert stride");
     }
+    if (is_mode_c_v2(n16)) {
+        const size_t rbytes = mode_c_row_bytes(cols, n16);
+        const size_t n_blk32 = cols >> 5;
+        for (size_t i = 0; i < n_rows; ++i) {
+            const size_t flat_r = row0 + i;
+            const size_t exp_idx = flat_r / rows_per_slab;
+            const size_t local_r = flat_r % rows_per_slab;
+            const uint8_t* row_p = slab_base + exp_idx * slab_stride + local_r * rbytes;
+            const float sc448 = fp16_to_f32(row_scales_fp16[flat_r]) * (1.0f / 448.0f);
+            float* dr = dst + i * cols;
+            for (size_t b32 = 0; b32 < n_blk32; ++b32) {
+                decode_mode_c_v2_blk32_f32(row_p, b32, n16, sc448, dr + b32 * 32u);
+            }
+        }
+        return;
+    }
     const int n8 = n16 >> 1;
     const auto radices = mode_c_radices(n8);
     const size_t n_blk8 = cols >> 3;
@@ -290,6 +445,21 @@ inline void decode_mode_c_to_f32(const uint8_t* slab, const uint16_t* row_scales
 inline void decode_mode_c_to_bf16(const uint8_t* slab, const uint16_t* row_scales_fp16,
                                   size_t rows, size_t cols, int n16, size_t slab_stride,
                                   uint16_t* dst) {
+    if (is_mode_c_v2(n16)) {
+        const size_t rbytes = mode_c_row_bytes(cols, n16);
+        const size_t n_blk32 = cols >> 5;
+        float tmp[32];
+        for (size_t r = 0; r < rows; ++r) {
+            const uint8_t* row_p = slab + r * rbytes;
+            const float sc448 = fp16_to_f32(row_scales_fp16[r]) * (1.0f / 448.0f);
+            uint16_t* dr = dst + r * cols;
+            for (size_t b32 = 0; b32 < n_blk32; ++b32) {
+                decode_mode_c_v2_blk32_f32(row_p, b32, n16, sc448, tmp);
+                for (int j = 0; j < 32; ++j) dr[b32 * 32u + (size_t)j] = f32_to_bf16_rn(tmp[j]);
+            }
+        }
+        return;
+    }
     const int n8 = n16 >> 1;
     const auto radices = mode_c_radices(n8);
     const size_t n_blk8 = cols >> 3;

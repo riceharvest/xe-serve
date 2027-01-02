@@ -418,10 +418,10 @@ TARGETS = [
     #     Split-K BF16 SVD compensator, NVFP4/Mode-C embed_tokens, and native Zipf-MCKP LM head (13 kernels, 0-spill gated).
     ("muse_glimmer_frk1", "muse_glimmer_frk1.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     15, True, None),
+     17, True, None),
     ("muse_glimmer_frk1_decode128", "muse_glimmer_frk1.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_FRK1_DECODE128_ONLY",
-     13, True, None),
+     15, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

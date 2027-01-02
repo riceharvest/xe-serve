@@ -641,7 +641,6 @@ MuseLinear load_muse_linear(L0Runtime& rt, const SafetensorsStore& st, Safetenso
             const TensorView& tv_p = st.get(wkey + ".frk1_mc_payload");
             const TensorView& tv_s = st.get(wkey + ".frk1_mc_scales");
             const int n16 = md.count(wkey + ".frk1_mc_n16") ? std::stoi(md.at(wkey + ".frk1_mc_n16")) : 48;
-            const int n8  = n16 >> 1;
             const int full_stride = md.count(wkey + ".frk1_mc_stride")
                                         ? std::stoi(md.at(wkey + ".frk1_mc_stride"))
                                         : (int)tv_p.nbytes;
@@ -662,7 +661,12 @@ MuseLinear load_muse_linear(L0Runtime& rt, const SafetensorsStore& st, Safetenso
                 if ((full_k % 64) != 0) {
                     throw std::runtime_error("MuseGlimmer FRK1: Mode-C row-slice requires K divisible by 64 for '" + base_name + "'");
                 }
-                const size_t row_bytes = ((size_t)(full_k >> 3) * (size_t)n8) >> 3;
+                const size_t row_bytes = (n16 == 128) ? ((size_t)(full_k >> 6) * 14u)
+                                       : (n16 == 130) ? ((size_t)(full_k >> 6) * 17u)
+                                       : (n16 == 132) ? ((size_t)(full_k >> 5) * 9u)
+                                       : (n16 == 148) ? ((size_t)(full_k >> 6) * 25u)
+                                       : (n16 == 150) ? ((size_t)(full_k >> 5) * 13u)
+                                       : (((size_t)(full_k >> 3) * (size_t)(n16 >> 1)) >> 3);
                 const size_t loc_bytes = (size_t)local_n * row_bytes;
                 const size_t loc_stride = ((loc_bytes + 4095u) / 4096u) * 4096u;
                 lin.mc_slab_stride = (int)loc_stride;
@@ -2050,12 +2054,16 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_frk1_fp8_lmhead_perm_f32 = nullptr;
     ze_kernel_handle_t k_frk1_nvfp4_lmhead_perm_f32 = nullptr;
     ze_kernel_handle_t k_frk1_mc_gemv_2r_bf16 = nullptr;
+    ze_kernel_handle_t k_frk1_mc_gemv_2r_xrot_bf16 = nullptr;
+    ze_kernel_handle_t k_frk1_mcv2_prep_x_f32 = nullptr;
     ze_kernel_handle_t k_frk1_mc_strip_dequant_bf16 = nullptr;
     ze_kernel_handle_t k_frk1_nvfp4_embed_bf16 = nullptr;
     ze_kernel_handle_t k_frk1_mode_c_embed_bf16 = nullptr;
     void* d_frk1_comp_h = nullptr;
     size_t frk1_comp_h_bytes = 0;
     int frk1_max_comp_rank = 0;
+    void* d_frk1_mc_xrot = nullptr;
+    size_t frk1_mc_xrot_bytes = 0;
 
     // Lean 128-GRF kernels (mod128)
     ze_kernel_handle_t k_q4_embed = nullptr;
@@ -2745,6 +2753,8 @@ struct MuseGlimmerModel::Impl {
         k_frk1_fp8_lmhead_perm_f32      = rt->get_kernel(mod_frk1_128, "mg_frk1_fp8_lmhead_perm_f32");
         k_frk1_nvfp4_lmhead_perm_f32    = rt->get_kernel(mod_frk1_128, "mg_frk1_nvfp4_lmhead_perm_f32");
         k_frk1_mc_gemv_2r_bf16          = rt->get_kernel(mod_frk1_128, "mg_frk1_mc_gemv_2r_bf16");
+        k_frk1_mc_gemv_2r_xrot_bf16     = rt->get_kernel(mod_frk1_128, "mg_frk1_mc_gemv_2r_xrot_bf16");
+        k_frk1_mcv2_prep_x_f32          = rt->get_kernel(mod_frk1_128, "mg_frk1_mcv2_prep_x_f32");
         k_frk1_mc_strip_dequant_bf16    = rt->get_kernel(mod_frk1_128, "mg_frk1_mc_strip_dequant_bf16");
         k_frk1_nvfp4_embed_bf16         = rt->get_kernel(mod_frk1_128, "mg_frk1_nvfp4_embed_bf16");
         k_frk1_mode_c_embed_bf16        = rt->get_kernel(mod_frk1_128, "mg_frk1_mode_c_embed_bf16");
@@ -3059,6 +3069,7 @@ struct MuseGlimmerModel::Impl {
         rel_d(link_inbox_dev[1], link_inbox_bytes);
         link_inbox_bytes = 0;
         rel_d(d_frk1_comp_h, frk1_comp_h_bytes);
+        rel_d(d_frk1_mc_xrot, frk1_mc_xrot_bytes);
         frk1_comp_h_bytes = 0;
         for (auto& lw : layers) {
             for (auto& c : lw.frk1_comp) {
@@ -4974,7 +4985,21 @@ struct MuseGlimmerModel::Impl {
                 }
             } else if (lin.is_frk1_mc()) {
                 const bool aligned_128 = (K % 128) == 0 && (N % 16) == 0;
-                if (M == 1 || !aligned_128 || !allow_xmx) {
+                if (M == 1 && lin.mc_n16 >= 128 && (K % 64) == 0 && k_frk1_mcv2_prep_x_f32 != nullptr && k_frk1_mc_gemv_2r_xrot_bf16 != nullptr) {
+                    const size_t need_xr = (size_t)K * sizeof(float);
+                    if (need_xr > frk1_mc_xrot_bytes) {
+                        if (d_frk1_mc_xrot) {
+                            rt->sync();
+                            rt->free_device(d_frk1_mc_xrot, frk1_mc_xrot_bytes);
+                        }
+                        d_frk1_mc_xrot = rt->alloc_device(need_xr);
+                        frk1_mc_xrot_bytes = need_xr;
+                    }
+                    rt->launch(k_frk1_mcv2_prep_x_f32, (uint32_t)(K >> 6), 1, 1, 16, 1, 1,
+                               x, d_frk1_mc_xrot, K);
+                    rt->launch(k_frk1_mc_gemv_2r_xrot_bf16, ceil_div_u32(N, 16), 1, 1, 128, 1, 1,
+                               d_frk1_mc_xrot, lin.w_dev, lin.sc_dev, y, K, N, lin.mc_n16);
+                } else if (M == 1 || !aligned_128 || !allow_xmx) {
                     rt->launch(k_frk1_mc_gemv_2r_bf16, ceil_div_u32(N, 16), 1, 1, 128, 1, 1,
                                x, lin.w_dev, lin.sc_dev, y, M, K, N, lin.mc_n16, lin.mc_slab_stride);
                 } else {
@@ -5210,7 +5235,7 @@ struct MuseGlimmerModel::Impl {
             last_logits_raw_bf16 = false;
         } else if (can_use_bf16_xmx_strided_top64(M, out_mult, softcap)) {
             launch_lm_head_f32(x, d_logits, M, out_mult, softcap, allow_xmx, /*skip_exl3_scale_softcap=*/true);
-            rt->launch(k_top64_s1_strided, (uint32_t)kTop64Parts, (uint32_t)M, 1, 256, 1, 1,
+            rt->launch(k_top64_s1_strided, (uint32_t)kTop64Parts, (uint32_t)M, 1, 64, 1, 1,
                        d_logits, d_top64_part_ids, d_top64_part_vals, M, v_local, lm_head.N, kTop64Parts);
             rt->launch(k_top64_s2_scaled, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_top64_part_ids, d_top64_part_vals, d_top64_ids, d_top64_vals,

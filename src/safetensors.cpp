@@ -1085,10 +1085,20 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
             const bool has_t0s = bmap.count("tier0_scales") > 0;
             const bool has_t1p = bmap.count("tier1_packed") > 0;
             const bool has_t1s = bmap.count("tier1_scales") > 0;
+            const bool has_t2p = bmap.count("tier2_slab") > 0;
+            const bool has_t2s = bmap.count("tier2_scales") > 0;
             const TensorView v_t0s = has_t0s ? mk_blob_view(bmap["tier0_scales"]) : TensorView{};
             const TensorView v_t1p = has_t1p ? mk_blob_view(bmap["tier1_packed"]) : TensorView{};
             const TensorView v_t1s = has_t1s ? mk_blob_view(bmap["tier1_scales"]) : TensorView{};
-            if (has_t0s && has_t1p && has_t1s && o0 == 0 && o1 > 0 && o2 > o1) {
+            const TensorView v_t2p = has_t2p ? mk_blob_view(bmap["tier2_slab"]) : TensorView{};
+            const TensorView v_t2s = has_t2s ? mk_blob_view(bmap["tier2_scales"]) : TensorView{};
+            const int t2_n16 = em.has("tier2_n16") ? (int)em.at("tier2_n16").as_int() : 48;
+            const size_t t2_stride = em.has("tier2_slab_stride")
+                                         ? (size_t)em.at("tier2_slab_stride").as_int()
+                                         : v_t2p.nbytes;
+            const size_t v_rows = (size_t)lshape[0];
+            const size_t v_hid  = (size_t)lshape[1];
+            if (has_t0s && has_t1p && has_t1s && o0 == 0 && o1 > 0 && o2 > o1 && o2 == v_rows) {
                 tensors_[name + ".frk1_zipf_perm"] = v_perm;
                 tensors_[name + ".frk1_zipf_t0_w"] = v_t0w;
                 tensors_[name + ".frk1_zipf_t0_s"] = v_t0s;
@@ -1105,14 +1115,16 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
             const float*   t0s_p  = has_t0s ? reinterpret_cast<const float*>(v_t0s.data) : nullptr;
             const uint8_t* t1p_p  = has_t1p ? v_t1p.data : nullptr;
             const uint8_t* t1s_p  = has_t1s ? v_t1s.data : nullptr;
-            const size_t v_rows = (size_t)lshape[0];
-            const size_t v_hid  = (size_t)lshape[1];
+            const uint8_t* t2p_p  = has_t2p ? v_t2p.data : nullptr;
+            const uint16_t* t2s_p = has_t2s ? reinterpret_cast<const uint16_t*>(v_t2s.data) : nullptr;
             const float  sg_f   = (float)s_global;
             add_virtual(name, "BF16", lshape, nelems * 2,
-                        [v_rows, v_hid, perm_p, o0, o1, o2, t0w_p, t0s_p, t0_fp8, t1p_p, t1s_p, sg_f, t1_nv, t1_gs](void* dst_v) {
+                        [v_rows, v_hid, perm_p, o0, o1, o2, t0w_p, t0s_p, t0_fp8, t1p_p, t1s_p, sg_f, t1_nv, t1_gs,
+                         t2p_p, t2s_p, t2_n16, t2_stride](void* dst_v) {
                 frk1::decode_zipf_mckp_vocab_to_bf16(
                     v_rows, v_hid, perm_p, o0, o1, o2, t0w_p, t0s_p, t0_fp8,
-                    t1p_p, t1s_p, sg_f, t1_nv, t1_gs, reinterpret_cast<uint16_t*>(dst_v));
+                    t1p_p, t1s_p, sg_f, t1_nv, t1_gs, reinterpret_cast<uint16_t*>(dst_v),
+                    t2p_p, t2s_p, t2_n16, t2_stride);
             });
             ++decoded_non_exp;
         } else if ((mode_name == "MODE_C_SLAB" || mode_name == "MODE_C_TRELLIS_3B") &&

@@ -9523,6 +9523,108 @@ static int run_muse_glimmer_eval_prefill_logits(xe2::MuseGlimmerPipeline& pipe,
     return 0;
 }
 
+static int run_nemochonk_eval_prefill_logits(xe2::NemoChonkPipeline& pipe,
+                                             const std::string& in_path,
+                                             const std::string& out_path,
+                                             int prefill_chunk) {
+    std::ifstream ifs(in_path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open --eval-prefill-logits input: " + in_path);
+    int32_t hdr[2] = {0, 0};
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    const int S = hdr[0], L = hdr[1];
+    if (S <= 0 || L <= 0) throw std::runtime_error("--eval-prefill-logits invalid shape");
+    if (L > pipe.max_seq_len()) {
+        throw std::runtime_error("--eval-prefill-logits sequence length " + std::to_string(L) +
+                                 " exceeds max_seq " + std::to_string(pipe.max_seq_len()));
+    }
+    std::vector<int32_t> ids((size_t)S * (size_t)L);
+    ifs.read(reinterpret_cast<char*>(ids.data()), (std::streamsize)(ids.size() * sizeof(int32_t)));
+    if (!ifs) throw std::runtime_error("--eval-prefill-logits truncated input");
+    const int V = pipe.config().vocab_size;
+    const int max_ch = xe2::NemoChonkModel::kMaxVerify;
+    const int req_ch = (prefill_chunk > 0) ? prefill_chunk : max_ch;
+    const int eff_chunk = std::min(req_ch, max_ch);
+    std::ofstream ofs(out_path, std::ios::binary);
+    if (!ofs) throw std::runtime_error("Cannot open --eval-prefill-logits output: " + out_path);
+    int32_t ohdr[3] = {S, L, V};
+    ofs.write(reinterpret_cast<const char*>(ohdr), sizeof(ohdr));
+
+    std::vector<int32_t> chunk_toks;
+    chunk_toks.reserve((size_t)eff_chunk);
+    std::vector<float> lg_f32;
+    std::vector<uint16_t> lg_f16((size_t)eff_chunk * (size_t)V);
+    auto t0 = std::chrono::steady_clock::now();
+    for (int s = 0; s < S; ++s) {
+        pipe.reset();
+        const int* seq = ids.data() + (size_t)s * (size_t)L;
+        for (int p0 = 0; p0 < L; p0 += eff_chunk) {
+            const int ch = std::min(eff_chunk, L - p0);
+            chunk_toks.assign(seq + p0, seq + p0 + ch);
+            (void)pipe.forward(chunk_toks, p0, &lg_f32, /*all_logits=*/true, /*skip_logits=*/false);
+            eval_write_f16_rows(ofs, lg_f32.data(), lg_f16, (size_t)ch * (size_t)V);
+            if (!ofs) throw std::runtime_error("--eval-prefill-logits write failed: " + out_path);
+        }
+    }
+    ofs.flush();
+    if (!ofs) throw std::runtime_error("--eval-prefill-logits flush failed: " + out_path);
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[eval-prefill-logits] S=%d L=%d V=%d chunk=%d -> %s in %.2fs\n",
+                S, L, V, eff_chunk, out_path.c_str(), dt);
+    return 0;
+}
+
+static int run_inkling2_eval_prefill_logits(xe2::Inkling2Engine& engine,
+                                            const std::string& in_path,
+                                            const std::string& out_path,
+                                            int prefill_chunk) {
+    std::ifstream ifs(in_path, std::ios::binary);
+    if (!ifs) throw std::runtime_error("Cannot open --eval-prefill-logits input: " + in_path);
+    int32_t hdr[2] = {0, 0};
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    const int S = hdr[0], L = hdr[1];
+    if (S <= 0 || L <= 0) throw std::runtime_error("--eval-prefill-logits invalid shape");
+    if (L > engine.max_seq_) {
+        throw std::runtime_error("--eval-prefill-logits sequence length " + std::to_string(L) +
+                                 " exceeds max_seq " + std::to_string(engine.max_seq_));
+    }
+    std::vector<int32_t> ids((size_t)S * (size_t)L);
+    ifs.read(reinterpret_cast<char*>(ids.data()), (std::streamsize)(ids.size() * sizeof(int32_t)));
+    if (!ifs) throw std::runtime_error("--eval-prefill-logits truncated input");
+    const int V = engine.cfg_.unpadded_vocab_size;
+    const int max_ch = 14;
+    const int req_ch = (prefill_chunk > 0) ? prefill_chunk : max_ch;
+    const int eff_chunk = std::min(req_ch, max_ch);
+    std::ofstream ofs(out_path, std::ios::binary);
+    if (!ofs) throw std::runtime_error("Cannot open --eval-prefill-logits output: " + out_path);
+    int32_t ohdr[3] = {S, L, V};
+    ofs.write(reinterpret_cast<const char*>(ohdr), sizeof(ohdr));
+
+    std::vector<int> pos_buf((size_t)eff_chunk);
+    std::vector<int> next_toks((size_t)eff_chunk);
+    std::vector<float> lg_f32((size_t)eff_chunk * (size_t)V);
+    std::vector<uint16_t> lg_f16((size_t)eff_chunk * (size_t)V);
+    auto t0 = std::chrono::steady_clock::now();
+    for (int s = 0; s < S; ++s) {
+        engine.reset_state();
+        const int* seq = ids.data() + (size_t)s * (size_t)L;
+        for (int p0 = 0; p0 < L; p0 += eff_chunk) {
+            const int ch = std::min(eff_chunk, L - p0);
+            for (int i = 0; i < ch; ++i) pos_buf[i] = p0 + i;
+            engine.forward_batch(seq + p0, pos_buf.data(), ch, next_toks.data(),
+                                 /*all_logits=*/true, nullptr);
+            engine.read_all_logits(lg_f32.data(), ch);
+            eval_write_f16_rows(ofs, lg_f32.data(), lg_f16, (size_t)ch * (size_t)V);
+            if (!ofs) throw std::runtime_error("--eval-prefill-logits write failed: " + out_path);
+        }
+    }
+    ofs.flush();
+    if (!ofs) throw std::runtime_error("--eval-prefill-logits flush failed: " + out_path);
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[eval-prefill-logits] S=%d L=%d V=%d chunk=%d -> %s in %.2fs\n",
+                S, L, V, eff_chunk, out_path.c_str(), dt);
+    return 0;
+}
+
 using Glm5LineageCache = xe2::LineagePrefixCache<xe2::Glm5NextPipeline::PrefixSnap>;
 using DsLineageCache = xe2::LineagePrefixCache<xe2::DeepseekV41Pipeline::PrefixSnap>;
 
@@ -13960,7 +14062,7 @@ static int run_main(int argc, char** original_argv) {
     }
     const bool gemma4_type = (model_type == "gemma4" || model_type == "gemma4_text");
     const bool eval_seq_supported = qwen4_moe_type || qwen3_hybrid_type || gemma4_type;
-    const bool eval_prefill_supported = eval_seq_supported || llama_dense_type || muse_glimmer_type;
+    const bool eval_prefill_supported = eval_seq_supported || llama_dense_type || muse_glimmer_type || (model_type == "inkling2_loop") || nemochonk_type;
     if (!eval_seq_in.empty() && !eval_seq_supported) {
         throw std::runtime_error("Fail-closed: --eval-seq-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, and Gemma-4 only (got model_type=" + model_type + ")");
     }
@@ -15357,9 +15459,15 @@ static int run_main(int argc, char** original_argv) {
             throw std::runtime_error("Fail-closed: --image on nemochonk needs the checkpoint's vision encoder and the "
                                      "nemochonk_vision kernel module (remove --no-vision)");
         }
+        if (!eval_prefill_in.empty()) {
+            po.model.rollback = false;
+        }
         xe2::NemoChonkPipeline pipe(model_dir, po);
         const int eff_mtp_k = nc_df ? draft_k : (pipe.has_mtp() ? nc_mtp_k : 0);
         std::printf("[nemochonk] %s | %s=%d\n", pipe.describe().c_str(), nc_df ? "dflash2_k" : "mtp_k", eff_mtp_k);
+        if (!eval_prefill_in.empty()) {
+            return run_nemochonk_eval_prefill_logits(pipe, eval_prefill_in, eval_prefill_out, prefill_chunk);
+        }
         std::unique_ptr<xe2::NemoChonkVisionEncoder> nc_vision;
         if (nc_vision_enabled) {
             const auto tv0 = std::chrono::steady_clock::now();
@@ -16168,6 +16276,9 @@ static int run_main(int argc, char** original_argv) {
         // Prompt chunks of 2048 rows (clamped to engine.max_m_): the prefill MoE reads each expert once per 32-route tile.
         int chunk = (prefill_chunk > 0) ? prefill_chunk : std::min(2048, engine.max_m_);
         if (no_graph) engine.use_graph_replay_ = false;
+        if (!eval_prefill_in.empty()) {
+            return run_inkling2_eval_prefill_logits(engine, eval_prefill_in, eval_prefill_out, prefill_chunk);
+        }
 
         if (dspark_k > 0) {
             xe2::Inkling2DSparkDrafter dspark(engine, kernel_dir, model_dir);

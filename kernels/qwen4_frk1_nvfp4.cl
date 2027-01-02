@@ -185,6 +185,170 @@ inline float frk_mc_dot8_gen(uint w, int n8, float8 x) {
 }
 
 // ============================================================================
+// Mode-C v2 (n16 in {128, 130, 132, 148, 150}): H_32 + Inline UE4M3 + Lloyd-Max
+// Matches frank/mode_c.py bit-for-bit (0 integer division, 0 SLM, 0 spill).
+// Note: frk_e4m3_scale(code) returns ue4m3 * 2^-8, so caller scales row_scale
+// by (256.0f / 448.0f) = (4.0f / 7.0f).
+// ============================================================================
+inline float frk_mcv2_h32_sign(uint k) {
+    uint x = (k ^ 0x9E3779B9u) * 0x85EBCA6Bu;
+    x = (x ^ (x >> 13)) * 0xC2B2AE35u;
+    x = x ^ (x >> 16);
+    return (x & 1u) ? -1.0f : 1.0f;
+}
+
+inline float frk_mcv2_lv2(uint c) {
+    const float mag = ((c == 0u) || (c == 3u)) ? 1.5104f : 0.4528f;
+    return (c < 2u) ? -mag : mag;
+}
+
+inline float frk_mcv2_lv3(uint c) {
+    const uint sym = (c < 4u) ? (3u - c) : (c - 4u);
+    const float mag = (sym == 0u) ? 0.2451f : ((sym == 1u) ? 0.7560f : ((sym == 2u) ? 1.3440f : 2.1520f));
+    return (c < 4u) ? -mag : mag;
+}
+
+inline void frk_mcv2_h32_inplace(float v[32]) {
+    // Exact 5-stage Walsh-Hadamard H_32 butterfly (constant indices -> 0 scratch)
+    #pragma unroll
+    for (int i = 0; i < 32; i += 2) {
+        const float a = v[i], b = v[i + 1];
+        v[i] = a + b; v[i + 1] = a - b;
+    }
+    #pragma unroll
+    for (int i = 0; i < 32; i += 4) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float a = v[i + j], b = v[i + j + 2];
+            v[i + j] = a + b; v[i + j + 2] = a - b;
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 32; i += 8) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float a = v[i + j], b = v[i + j + 4];
+            v[i + j] = a + b; v[i + j + 4] = a - b;
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 32; i += 16) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float a = v[i + j], b = v[i + j + 8];
+            v[i + j] = a + b; v[i + j + 8] = a - b;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const float a = v[j], b = v[j + 16];
+        v[j] = a + b; v[j + 16] = a - b;
+    }
+}
+
+inline void frk_mcv2_decode32_f32(__global const uchar* slab, long row, int blk32, int K, int n16, float v[32]) {
+    int gs = 64, bb = 17, bc = 2;
+    if      (n16 == 128) { gs = 64; bb = 14; bc = 158; }
+    else if (n16 == 130) { gs = 64; bb = 17; bc = 2;   }
+    else if (n16 == 132) { gs = 32; bb = 9;  bc = 2;   }
+    else if (n16 == 148) { gs = 64; bb = 25; bc = 3;   }
+    else                 { gs = 32; bb = 13; bc = 3;   }
+
+    const int n_grp = (gs == 32) ? (K >> 5) : (K >> 6);
+    const int g     = (gs == 32) ? blk32    : (blk32 >> 1);
+    const int hi    = (gs == 32) ? 0        : (blk32 & 1);
+    __global const uchar* bp = slab + (row * (long)n_grp + (long)g) * (long)bb;
+    float sc = frk_e4m3_scale((uint)bp[0]) * 0.1767766952966369f;
+    __global const uchar* pay = bp + 1;
+
+    if (bc == 2) {
+        __global const uchar* p = pay + hi * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint b = (uint)p[i];
+            v[4 * i + 0] = frk_mcv2_lv2((b     ) & 3u);
+            v[4 * i + 1] = frk_mcv2_lv2((b >> 2) & 3u);
+            v[4 * i + 2] = frk_mcv2_lv2((b >> 4) & 3u);
+            v[4 * i + 3] = frk_mcv2_lv2((b >> 6) & 3u);
+        }
+    } else if (bc == 3) {
+        __global const uchar* p = pay + hi * 12;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint w = (uint)p[3 * i] | ((uint)p[3 * i + 1] << 8) | ((uint)p[3 * i + 2] << 16);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[8 * i + j] = frk_mcv2_lv3((w >> (3 * j)) & 7u);
+        }
+    } else {
+        sc *= 1.2240f;
+        if (hi == 0) {
+            #pragma unroll
+            for (int bi = 0; bi < 6; ++bi) {
+                uint bv = (uint)pay[bi];
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    const uint q = (bv * 171u) >> 9;
+                    v[5 * bi + j] = (float)(bv - q * 3u) - 1.0f;
+                    bv = q;
+                }
+            }
+            uint b6 = (uint)pay[6];
+            uint q0 = (b6 * 171u) >> 9; v[30] = (float)(b6 - q0 * 3u) - 1.0f;
+            uint q1 = (q0 * 171u) >> 9; v[31] = (float)(q0 - q1 * 3u) - 1.0f;
+        } else {
+            uint b6 = (uint)pay[6];
+            b6 = (b6 * 171u) >> 9;
+            b6 = (b6 * 171u) >> 9;
+            uint q0 = (b6 * 171u) >> 9; v[0] = (float)(b6 - q0 * 3u) - 1.0f;
+            uint q1 = (q0 * 171u) >> 9; v[1] = (float)(q0 - q1 * 3u) - 1.0f;
+            uint q2 = (q1 * 171u) >> 9; v[2] = (float)(q1 - q2 * 3u) - 1.0f;
+            #pragma unroll
+            for (int bi = 0; bi < 5; ++bi) {
+                uint bv = (uint)pay[7 + bi];
+                #pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    const uint q = (bv * 171u) >> 9;
+                    v[3 + 5 * bi + j] = (float)(bv - q * 3u) - 1.0f;
+                    bv = q;
+                }
+            }
+            uint bt = (uint)pay[12];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint q = (bt * 171u) >> 9;
+                v[28 + j] = (float)(bt - q * 3u) - 1.0f;
+                bt = q;
+            }
+        }
+    }
+
+    frk_mcv2_h32_inplace(v);
+    const uint k0 = (uint)(blk32 * 32);
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        v[j] *= sc * frk_mcv2_h32_sign(k0 + (uint)j);
+    }
+}
+
+inline float frk_mcv2_dot32(__global const uchar* slab, long row, int blk32, int K, int n16,
+                            __global const uint4* x_ptr) {
+    float v[32];
+    frk_mcv2_decode32_f32(slab, row, blk32, K, n16, v);
+    const int b0 = blk32 << 2;
+    float d0 = 0.0f, d1 = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float8 xv = frk_unpack_bf16_8(x_ptr[b0 + s]);
+        const int o = s * 8;
+        d0 = fma(v[o + 0], xv.s0, d0); d1 = fma(v[o + 1], xv.s1, d1);
+        d0 = fma(v[o + 2], xv.s2, d0); d1 = fma(v[o + 3], xv.s3, d1);
+        d0 = fma(v[o + 4], xv.s4, d0); d1 = fma(v[o + 5], xv.s5, d1);
+        d0 = fma(v[o + 6], xv.s6, d0); d1 = fma(v[o + 7], xv.s7, d1);
+    }
+    return d0 + d1;
+}
+
+// ============================================================================
 // 1. NVFP4 MoE W13 (stacked [gate (0..I-1); up (I..2I-1)]) + SiLU*up (128-GRF)
 // Grid: (ceil(I / rows_per_wg), M * top_k, 1), local = (rows_per_wg * 16, 1, 1)
 // s_global_scaled = s_global * 4194304.0f (2^22)
@@ -616,20 +780,32 @@ __kernel void q4_frk1_mc_w13_swiglu(
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
-    for (int b0 = 0; b0 < n_blk8; b0 += 16) {
-        const int b = b0 + lane;
-        if (b < n_blk8) {
-            const uint wg = frk_mc_read_word(slab, (g_w0 + (long)b) * (long)n8, n8, slab_stride);
-            const uint wu = frk_mc_read_word(slab, (u_w0 + (long)b) * (long)n8, n8, slab_stride);
-            const float8 xv = frk_unpack_bf16_8(x_ptr[b]);
-            acc_g += frk_mc_dot8_gen(wg, n8, xv);
-            acc_u += frk_mc_dot8_gen(wu, n8, xv);
+    if (n16 >= 128) {
+        const int n_blk32 = K >> 5;
+        for (int b0 = 0; b0 < n_blk32; b0 += 16) {
+            const int b32 = b0 + lane;
+            if (b32 < n_blk32) {
+                acc_g += frk_mcv2_dot32(slab, (long)j, b32, K, n16, x_ptr);
+                acc_u += frk_mcv2_dot32(slab, (long)(j + inter_size), b32, K, n16, x_ptr);
+            }
+        }
+    } else {
+        for (int b0 = 0; b0 < n_blk8; b0 += 16) {
+            const int b = b0 + lane;
+            if (b < n_blk8) {
+                const uint wg = frk_mc_read_word(slab, (g_w0 + (long)b) * (long)n8, n8, slab_stride);
+                const uint wu = frk_mc_read_word(slab, (u_w0 + (long)b) * (long)n8, n8, slab_stride);
+                const float8 xv = frk_unpack_bf16_8(x_ptr[b]);
+                acc_g += frk_mc_dot8_gen(wg, n8, xv);
+                acc_u += frk_mc_dot8_gen(wu, n8, xv);
+            }
         }
     }
 
+    const float sc_mult = (n16 >= 128) ? (256.0f / 448.0f) : (1.0f / 127.0f);
     const long s_base = (long)expert * (long)(2 * inter_size) + (long)j;
-    const float gv = sub_group_reduce_add(acc_g) * (convert_float(S13[s_base]) * (1.0f / 127.0f));
-    const float uv = sub_group_reduce_add(acc_u) * (convert_float(S13[s_base + (long)inter_size]) * (1.0f / 127.0f));
+    const float gv = sub_group_reduce_add(acc_g) * (convert_float(S13[s_base]) * sc_mult);
+    const float uv = sub_group_reduce_add(acc_u) * (convert_float(S13[s_base + (long)inter_size]) * sc_mult);
     if (lane == 0) {
         Act[(long)route * (long)inter_size + (long)j] = frk_f32_to_bf16(frk_silu(gv) * uv);
     }
@@ -667,6 +843,7 @@ __kernel void q4_frk1_mc_w2_reduce_sh(
     const long w_row0 = (long)j * (long)n_blk8;
     float total = 0.0f;
 
+    const float sc_mult = (n16 >= 128) ? (256.0f / 448.0f) : (1.0f / 127.0f);
     for (int k = 0; k < top_k; ++k) {
         const long route  = r_base + (long)k;
         const int  expert = ids[route];
@@ -674,14 +851,24 @@ __kernel void q4_frk1_mc_w2_reduce_sh(
         __global const uchar* slab  = W2 + (long)expert * (long)slab_stride;
         __global const uint4* a_ptr = (__global const uint4*)(Act + route * (long)inter_size);
         float acc_e = 0.0f;
-        for (int b0 = 0; b0 < n_blk8; b0 += 16) {
-            const int b = b0 + lane;
-            if (b < n_blk8) {
-                const uint ww = frk_mc_read_word(slab, (w_row0 + (long)b) * (long)n8, n8, slab_stride);
-                acc_e += frk_mc_dot8_gen(ww, n8, frk_unpack_bf16_8(a_ptr[b]));
+        if (n16 >= 128) {
+            const int n_blk32 = inter_size >> 5;
+            for (int b0 = 0; b0 < n_blk32; b0 += 16) {
+                const int b32 = b0 + lane;
+                if (b32 < n_blk32) {
+                    acc_e += frk_mcv2_dot32(slab, (long)j, b32, inter_size, n16, a_ptr);
+                }
+            }
+        } else {
+            for (int b0 = 0; b0 < n_blk8; b0 += 16) {
+                const int b = b0 + lane;
+                if (b < n_blk8) {
+                    const uint ww = frk_mc_read_word(slab, (w_row0 + (long)b) * (long)n8, n8, slab_stride);
+                    acc_e += frk_mc_dot8_gen(ww, n8, frk_unpack_bf16_8(a_ptr[b]));
+                }
             }
         }
-        const float sc = convert_float(S2[(long)expert * (long)H + (long)j]) * (1.0f / 127.0f);
+        const float sc = convert_float(S2[(long)expert * (long)H + (long)j]) * sc_mult;
         const float ek = frk_bf16_to_f32(frk_f32_to_bf16(sub_group_reduce_add(acc_e) * sc));
         if (lane == 0) total = fma(wk, ek, total);
     }
@@ -724,15 +911,26 @@ __kernel void q4_frk1_mc_w2(
     const long w_row0 = (long)j * (long)n_blk8;
 
     float acc = 0.0f;
-    for (int b0 = 0; b0 < n_blk8; b0 += 16) {
-        const int b = b0 + lane;
-        if (b < n_blk8) {
-            const uint ww = frk_mc_read_word(slab, (w_row0 + (long)b) * (long)n8, n8, slab_stride);
-            acc += frk_mc_dot8_gen(ww, n8, frk_unpack_bf16_8(a_ptr[b]));
+    if (n16 >= 128) {
+        const int n_blk32 = inter_size >> 5;
+        for (int b0 = 0; b0 < n_blk32; b0 += 16) {
+            const int b32 = b0 + lane;
+            if (b32 < n_blk32) {
+                acc += frk_mcv2_dot32(slab, (long)j, b32, inter_size, n16, a_ptr);
+            }
+        }
+    } else {
+        for (int b0 = 0; b0 < n_blk8; b0 += 16) {
+            const int b = b0 + lane;
+            if (b < n_blk8) {
+                const uint ww = frk_mc_read_word(slab, (w_row0 + (long)b) * (long)n8, n8, slab_stride);
+                acc += frk_mc_dot8_gen(ww, n8, frk_unpack_bf16_8(a_ptr[b]));
+            }
         }
     }
 
-    const float sc = convert_float(S2[(long)expert * (long)H + (long)j]) * (1.0f / 127.0f);
+    const float sc_mult = (n16 >= 128) ? (256.0f / 448.0f) : (1.0f / 127.0f);
+    const float sc = convert_float(S2[(long)expert * (long)H + (long)j]) * sc_mult;
     const float val = sub_group_reduce_add(acc) * sc;
     if (lane == 0) {
         Out[(long)route * (long)H + (long)j] = frk_f32_to_bf16(val);
@@ -786,22 +984,34 @@ __kernel void ink2_frk1_mc_w13_swiglu(
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
-    for (int b0 = 0; b0 < n_blk8; b0 += 16) {
-        const int b = b0 + lane;
-        if (b < n_blk8) {
-            const uint wg = frk_mc_read_word(slab, (g_w0 + (long)b) * (long)n8, n8, slab_stride);
-            const uint wu = frk_mc_read_word(slab, (u_w0 + (long)b) * (long)n8, n8, slab_stride);
-            const float8 xv = frk_unpack_bf16_8(x_ptr[b]);
-            acc_g += frk_mc_dot8_gen(wg, n8, xv);
-            acc_u += frk_mc_dot8_gen(wu, n8, xv);
+    if (n16 >= 128) {
+        const int n_blk32 = K >> 5;
+        for (int b0 = 0; b0 < n_blk32; b0 += 16) {
+            const int b32 = b0 + lane;
+            if (b32 < n_blk32) {
+                acc_g += frk_mcv2_dot32(slab, row_g, b32, K, n16, x_ptr);
+                acc_u += frk_mcv2_dot32(slab, row_u, b32, K, n16, x_ptr);
+            }
+        }
+    } else {
+        for (int b0 = 0; b0 < n_blk8; b0 += 16) {
+            const int b = b0 + lane;
+            if (b < n_blk8) {
+                const uint wg = frk_mc_read_word(slab, (g_w0 + (long)b) * (long)n8, n8, slab_stride);
+                const uint wu = frk_mc_read_word(slab, (u_w0 + (long)b) * (long)n8, n8, slab_stride);
+                const float8 xv = frk_unpack_bf16_8(x_ptr[b]);
+                acc_g += frk_mc_dot8_gen(wg, n8, xv);
+                acc_u += frk_mc_dot8_gen(wu, n8, xv);
+            }
         }
     }
 
+    const float sc_mult = (n16 >= 128) ? (256.0f / 448.0f) : (1.0f / 127.0f);
     const long s_base = (long)expert * (long)(2 * inter_size);
     const float gv = frk_bf16_to_f32(frk_f32_to_bf16(
-        sub_group_reduce_add(acc_g) * (convert_float(S13[s_base + row_g]) * (1.0f / 127.0f))));
+        sub_group_reduce_add(acc_g) * (convert_float(S13[s_base + row_g]) * sc_mult)));
     const float uv = frk_bf16_to_f32(frk_f32_to_bf16(
-        sub_group_reduce_add(acc_u) * (convert_float(S13[s_base + row_u]) * (1.0f / 127.0f))));
+        sub_group_reduce_add(acc_u) * (convert_float(S13[s_base + row_u]) * sc_mult)));
     if (lane == 0) {
         Act[(long)route * (long)inter_size + (long)j] =
             frk_f32_to_bf16(ink2_swiglu_softcap(gv, uv, gate_cap, up_cap));
@@ -1164,6 +1374,18 @@ inline int8 frk_mc_b16_bf16(__global const uchar* slab, long w_idx0, int n8, int
     return as_int8((ushort16)(frk_mc_unpack8_bf16(w0, n8), frk_mc_unpack8_bf16(w1, n8)));
 }
 
+inline void frk_mcv2_b32_bf16(__global const uchar* slab, long row, int blk32, int K, int n16,
+                              int8* b_lo, int8* b_hi) {
+    float v[32];
+    frk_mcv2_decode32_f32(slab, row, blk32, K, n16, v);
+    const ushort8 u0 = intel_convert_bfloat168_as_ushort8((float8)(v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]));
+    const ushort8 u1 = intel_convert_bfloat168_as_ushort8((float8)(v[8],v[9],v[10],v[11],v[12],v[13],v[14],v[15]));
+    const ushort8 u2 = intel_convert_bfloat168_as_ushort8((float8)(v[16],v[17],v[18],v[19],v[20],v[21],v[22],v[23]));
+    const ushort8 u3 = intel_convert_bfloat168_as_ushort8((float8)(v[24],v[25],v[26],v[27],v[28],v[29],v[30],v[31]));
+    *b_lo = as_int8((ushort16)(u0, u1));
+    *b_hi = as_int8((ushort16)(u2, u3));
+}
+
 // 12. Bucketed Mode-C 0x3600 W13 (stacked gate; up) + SiLU*up via BF16 XMX DPAS (256-GRF, 0-spill)
 // Grid: (ceil(inter_size / 64), max_tiles, 1), local = (64, 1, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -1207,12 +1429,18 @@ __kernel void q4_frk1_mc_w13_xmx(
         for (int i = 0; i < 4; ++i) acc[nb][i] = (float8)(0.0f);
 
     for (int k0 = 0; k0 < K; k0 += 32) {
-        const long b0 = (long)(k0 >> 3);
         int8 b[2][2];
-        b[0][0] = frk_mc_b16_bf16(slab, row_g * n_blk8 + b0,      n8, slab_stride);
-        b[0][1] = frk_mc_b16_bf16(slab, row_g * n_blk8 + b0 + 2L, n8, slab_stride);
-        b[1][0] = frk_mc_b16_bf16(slab, row_u * n_blk8 + b0,      n8, slab_stride);
-        b[1][1] = frk_mc_b16_bf16(slab, row_u * n_blk8 + b0 + 2L, n8, slab_stride);
+        if (n16 >= 128) {
+            const int blk32 = k0 >> 5;
+            frk_mcv2_b32_bf16(slab, row_g, blk32, K, n16, &b[0][0], &b[0][1]);
+            frk_mcv2_b32_bf16(slab, row_u, blk32, K, n16, &b[1][0], &b[1][1]);
+        } else {
+            const long b0 = (long)(k0 >> 3);
+            b[0][0] = frk_mc_b16_bf16(slab, row_g * n_blk8 + b0,      n8, slab_stride);
+            b[0][1] = frk_mc_b16_bf16(slab, row_g * n_blk8 + b0 + 2L, n8, slab_stride);
+            b[1][0] = frk_mc_b16_bf16(slab, row_u * n_blk8 + b0,      n8, slab_stride);
+            b[1][1] = frk_mc_b16_bf16(slab, row_u * n_blk8 + b0 + 2L, n8, slab_stride);
+        }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             ushort a[16];
@@ -1228,9 +1456,10 @@ __kernel void q4_frk1_mc_w13_xmx(
         }
     }
 
+    const float sc_mult = (n16 >= 128) ? (256.0f / 448.0f) : (1.0f / 127.0f);
     const long s_base = (long)expert * (long)(2 * inter_size) + (long)j;
-    const float sc_g = convert_float(S[s_base]) * (1.0f / 127.0f);
-    const float sc_u = convert_float(S[s_base + (long)inter_size]) * (1.0f / 127.0f);
+    const float sc_g = convert_float(S[s_base]) * sc_mult;
+    const float sc_u = convert_float(S[s_base + (long)inter_size]) * sc_mult;
     const int dst_col = out_k_perm ? frk_nv_kperm(j) : j;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -1289,12 +1518,18 @@ __kernel void q4_frk1_mc_w2_xmx(
         for (int i = 0; i < 4; ++i) acc[nb][i] = (float8)(0.0f);
 
     for (int k0 = 0; k0 < K; k0 += 32) {
-        const long b0 = (long)(k0 >> 3);
         int8 b[2][2];
-        b[0][0] = frk_mc_b16_bf16(slab, row_a * n_blk8 + b0,      n8, slab_stride);
-        b[0][1] = frk_mc_b16_bf16(slab, row_a * n_blk8 + b0 + 2L, n8, slab_stride);
-        b[1][0] = frk_mc_b16_bf16(slab, row_b * n_blk8 + b0,      n8, slab_stride);
-        b[1][1] = frk_mc_b16_bf16(slab, row_b * n_blk8 + b0 + 2L, n8, slab_stride);
+        if (n16 >= 128) {
+            const int blk32 = k0 >> 5;
+            frk_mcv2_b32_bf16(slab, row_a, blk32, K, n16, &b[0][0], &b[0][1]);
+            frk_mcv2_b32_bf16(slab, row_b, blk32, K, n16, &b[1][0], &b[1][1]);
+        } else {
+            const long b0 = (long)(k0 >> 3);
+            b[0][0] = frk_mc_b16_bf16(slab, row_a * n_blk8 + b0,      n8, slab_stride);
+            b[0][1] = frk_mc_b16_bf16(slab, row_a * n_blk8 + b0 + 2L, n8, slab_stride);
+            b[1][0] = frk_mc_b16_bf16(slab, row_b * n_blk8 + b0,      n8, slab_stride);
+            b[1][1] = frk_mc_b16_bf16(slab, row_b * n_blk8 + b0 + 2L, n8, slab_stride);
+        }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             ushort a[16];
@@ -1310,9 +1545,10 @@ __kernel void q4_frk1_mc_w2_xmx(
         }
     }
 
+    const float sc_mult = (n16 >= 128) ? (256.0f / 448.0f) : (1.0f / 127.0f);
     const long s_base = (long)expert * (long)H + (long)(n0 + lane);
-    const float sc0 = convert_float(S[s_base]) * (1.0f / 127.0f);
-    const float sc1 = convert_float(S[s_base + 16L]) * (1.0f / 127.0f);
+    const float sc0 = convert_float(S[s_base]) * sc_mult;
+    const float sc1 = convert_float(S[s_base + 16L]) * sc_mult;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         #pragma unroll
@@ -1373,12 +1609,18 @@ __kernel void ink2_frk1_mc_w13_xmx(
         for (int i = 0; i < 4; ++i) acc[nb][i] = (float8)(0.0f);
 
     for (int k0 = 0; k0 < K; k0 += 32) {
-        const long b0 = (long)(k0 >> 3);
         int8 b[2][2];
-        b[0][0] = frk_mc_b16_bf16(slab, row_g * n_blk8 + b0,      n8, slab_stride);
-        b[0][1] = frk_mc_b16_bf16(slab, row_g * n_blk8 + b0 + 2L, n8, slab_stride);
-        b[1][0] = frk_mc_b16_bf16(slab, row_u * n_blk8 + b0,      n8, slab_stride);
-        b[1][1] = frk_mc_b16_bf16(slab, row_u * n_blk8 + b0 + 2L, n8, slab_stride);
+        if (n16 >= 128) {
+            const int blk32 = k0 >> 5;
+            frk_mcv2_b32_bf16(slab, row_g, blk32, K, n16, &b[0][0], &b[0][1]);
+            frk_mcv2_b32_bf16(slab, row_u, blk32, K, n16, &b[1][0], &b[1][1]);
+        } else {
+            const long b0 = (long)(k0 >> 3);
+            b[0][0] = frk_mc_b16_bf16(slab, row_g * n_blk8 + b0,      n8, slab_stride);
+            b[0][1] = frk_mc_b16_bf16(slab, row_g * n_blk8 + b0 + 2L, n8, slab_stride);
+            b[1][0] = frk_mc_b16_bf16(slab, row_u * n_blk8 + b0,      n8, slab_stride);
+            b[1][1] = frk_mc_b16_bf16(slab, row_u * n_blk8 + b0 + 2L, n8, slab_stride);
+        }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             ushort a[16];
@@ -1394,9 +1636,10 @@ __kernel void ink2_frk1_mc_w13_xmx(
         }
     }
 
+    const float sc_mult = (n16 >= 128) ? (256.0f / 448.0f) : (1.0f / 127.0f);
     const long s_base = (long)expert * (long)(2 * inter_size);
-    const float sc_g  = convert_float(S[s_base + row_g]) * (1.0f / 127.0f);
-    const float sc_u  = convert_float(S[s_base + row_u]) * (1.0f / 127.0f);
+    const float sc_g  = convert_float(S[s_base + row_g]) * sc_mult;
+    const float sc_u  = convert_float(S[s_base + row_u]) * sc_mult;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         #pragma unroll
@@ -1456,12 +1699,18 @@ __kernel void ink2_frk1_mc_w2_xmx(
         for (int i = 0; i < 4; ++i) acc[nb][i] = (float8)(0.0f);
 
     for (int k0 = 0; k0 < K; k0 += 32) {
-        const long b0 = (long)(k0 >> 3);
         int8 b[2][2];
-        b[0][0] = frk_mc_b16_bf16(slab, row_a * n_blk8 + b0,      n8, slab_stride);
-        b[0][1] = frk_mc_b16_bf16(slab, row_a * n_blk8 + b0 + 2L, n8, slab_stride);
-        b[1][0] = frk_mc_b16_bf16(slab, row_b * n_blk8 + b0,      n8, slab_stride);
-        b[1][1] = frk_mc_b16_bf16(slab, row_b * n_blk8 + b0 + 2L, n8, slab_stride);
+        if (n16 >= 128) {
+            const int blk32 = k0 >> 5;
+            frk_mcv2_b32_bf16(slab, row_a, blk32, K, n16, &b[0][0], &b[0][1]);
+            frk_mcv2_b32_bf16(slab, row_b, blk32, K, n16, &b[1][0], &b[1][1]);
+        } else {
+            const long b0 = (long)(k0 >> 3);
+            b[0][0] = frk_mc_b16_bf16(slab, row_a * n_blk8 + b0,      n8, slab_stride);
+            b[0][1] = frk_mc_b16_bf16(slab, row_a * n_blk8 + b0 + 2L, n8, slab_stride);
+            b[1][0] = frk_mc_b16_bf16(slab, row_b * n_blk8 + b0,      n8, slab_stride);
+            b[1][1] = frk_mc_b16_bf16(slab, row_b * n_blk8 + b0 + 2L, n8, slab_stride);
+        }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             ushort a[16];
@@ -1477,9 +1726,10 @@ __kernel void ink2_frk1_mc_w2_xmx(
         }
     }
 
+    const float sc_mult = (n16 >= 128) ? (256.0f / 448.0f) : (1.0f / 127.0f);
     const long s_base = (long)expert * (long)H + (long)(n0 + lane);
-    const float sc0 = convert_float(S[s_base]) * (1.0f / 127.0f);
-    const float sc1 = convert_float(S[s_base + 16L]) * (1.0f / 127.0f);
+    const float sc0 = convert_float(S[s_base]) * sc_mult;
+    const float sc1 = convert_float(S[s_base + 16L]) * sc_mult;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         #pragma unroll

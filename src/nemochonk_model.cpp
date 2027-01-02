@@ -7592,7 +7592,7 @@ struct NemoChonkModel::Impl {
         // (every EXL3 checkpoint) allow slot replay but run the step here.
         if (recording_cl == nullptr) update_slot_seq_states(false);
         // Save recent target post-norm hidden states for MTP (and keep MTP KV synced during prefill!)
-        if (mtp.loaded && !slot_rows) {
+        if (mtp.loaded && !slot_rows && !all_logits) {
             const bool is_prefill_chunk = (M > 1) && (start_pos == 0 || mtp.synced_pos == start_pos - 1);
             if (is_prefill_chunk && tokens.size() == (size_t)M) {
                 // Save last row s_x[M-1] into mtp_h_cur_dev before run_mtp_forward reuses s_x

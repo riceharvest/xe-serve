@@ -1121,8 +1121,8 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
                 if ((n16_13 & 1) != 0 || (n16_2 & 1) != 0) {
                     throw std::runtime_error("Inkling2 Mode-C MoE requires even n16");
                 }
-                (void)frk1::mode_c_radices(n16_13 >> 1);
-                (void)frk1::mode_c_radices(n16_2 >> 1);
+                if (!frk1::is_mode_c_v2(n16_13)) (void)frk1::mode_c_radices(n16_13 >> 1);
+                if (!frk1::is_mode_c_v2(n16_2))  (void)frk1::mode_c_radices(n16_2 >> 1);
                 const size_t st13 = (size_t)std::stoull(st.metadata().at(frk1_w13 + ".frk1_mc_stride"));
                 const size_t st2  = (size_t)std::stoull(st.metadata().at(frk1_w2  + ".frk1_mc_stride"));
                 if (st13 == 0 || st13 > (size_t)std::numeric_limits<int>::max() ||
